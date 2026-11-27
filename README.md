@@ -42,7 +42,7 @@ remoteapp-client connect pc.example.net --gateway rdgw.example.net --cert strict
 
 `open` 读取 UTF-8 或带 BOM 的 UTF-16 配置，导入地址、账号、域、应用、桌面尺寸、网关和连接代理路由信息。密码、设备重定向、证书策略以及 FreeRDP 专有选项由本机客户端策略决定。剪贴板默认关闭，可用 `--clipboard` 对当前会话开启。密码交互由 FreeRDP 处理。证书默认由 FreeRDP 交互确认，也可用 `--cert strict` 拒绝未验证证书，或用 `--cert tofu` 记录首次信任。
 
-## 并行运行 RemoteApp
+## 在同一会话中运行多个 RemoteApp
 
 ```sh
 remoteapp-client connect rds.example.net --user alice \
@@ -52,9 +52,38 @@ remoteapp-client open ./Calculator.rdp './Text Editor.rdp' \
   --performance low-bandwidth --log-dir "$HOME/.local/state/remoteapp-client"
 ```
 
-批量模式为每个应用启动独立的 Rust 客户端和 FreeRDP 连接。每条连接在自己的终端中交互处理认证和证书，可关闭对应的应用窗口或终端。一个连接退出或启动失败时，客户端继续保留其他连接。批量模式需要 `x-terminal-emulator` 或 `xterm`。也可通过 `REMOTEAPP_TERMINAL` 指定支持 `-T TITLE -e EXECUTABLE ARG...` 的终端程序。
+一次命令只建立一条 RDP 连接。认证完成后，客户端在同一个 RAIL 通道上依次请求启动各应用。每个应用在独立窗口里运行，关闭某个窗口不会主动断开连接，服务器拒绝某个应用后仍会尝试启动其余应用。多个 `.rdp` 文件的服务器、账号、网关和连接代理路由必须一致。每次命令建立自己的会话，连接断开时会影响该会话内所有窗口。
 
-同一账号的并发连接由 RDS 主机和连接代理控制。如果服务器将同一账号限制为一个会话，后启动的连接可能接管先前的会话。该模式按应用创建连接。[微软 RDS 单会话策略](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-admx-terminalserver#ts_single_session) · [FreeRDP 多应用连接行为](https://github.com/FreeRDP/FreeRDP/issues/12625)
+### 构建共享会话后端
+
+单应用和桌面连接可继续使用发行版的 FreeRDP。批量模式需要带仓库中 RAIL 启动队列扩展的 FreeRDP X11 后端。下例使用 FreeRDP 2.11.7，适用于 Debian 10，也可使用已验证的 FreeRDP 3.15.0 源码。先下载并解压 [FreeRDP 源码](https://github.com/FreeRDP/FreeRDP/releases)。
+
+```sh
+sudo apt install build-essential cmake pkg-config python3 libssl-dev zlib1g-dev \
+  libx11-dev libxext-dev libxinerama-dev libxcursor-dev libxrandr-dev libxrender-dev \
+  libxi-dev libxkbfile-dev libxtst-dev libxv-dev libxfixes-dev
+
+# 在 RemoteAppClient 仓库根目录运行，源目录按实际路径修改
+source_dir=/path/to/FreeRDP-2.11.7
+python3 freerdp/prepare.py "$source_dir"
+prefix="$HOME/.local/lib/remoteapp-freerdp"
+cmake -S "$source_dir" -B "$source_dir/build-remoteapp" \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" \
+  -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_RPATH="$prefix/lib" \
+  -DWITH_X11=ON -DWITH_SERVER=OFF -DWITH_MANPAGES=OFF \
+  -DWITH_CLIENT_SDL=OFF -DWITH_FFMPEG=OFF -DWITH_SWSCALE=OFF \
+  -DWITH_CUPS=OFF -DWITH_FUSE=OFF -DWITH_UNICODE_BUILTIN=ON -DCHANNEL_URBDRC=OFF
+cmake --build "$source_dir/build-remoteapp" --target install -- -j2
+
+mkdir -p "$HOME/.local/bin"
+# FreeRDP 3 的构建产物可能名为 xfreerdp3
+backend="$prefix/bin/xfreerdp3"
+[ -x "$backend" ] || backend="$prefix/bin/xfreerdp"
+ln -s "$backend" "$HOME/.local/bin/xfreerdp-remoteapp"
+remoteapp-client doctor
+```
+
+也可用 `REMOTEAPP_FREERDP` 指定编译后的可执行文件。批量模式在启动连接前检查后端能力。应用启动由微软 [RAIL Client Execute](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/98a6e3c3-c2a9-42cc-ad91-0d9a6c211138) 和 [Execute Result](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/e17375d3-cc99-43b3-8a22-192a816647b5) 完成。
 
 ## 显示性能和日志
 
@@ -64,7 +93,7 @@ remoteapp-client open ./Calculator.rdp './Text Editor.rdp' \
 | `low-bandwidth` | 使用低带宽网络类型，并关闭拖动时的完整窗口更新，减少重绘。 |
 | `compatibility` | 使用已安装 FreeRDP 的原始显示设置。用于排查旧主机或驱动兼容性。 |
 
-默认日志级别为 `warn`。用 `--log-level info` 查看每个应用的启动、退出状态和运行时间，用 `debug` 获取 FreeRDP 的详细诊断。指定 `--log-dir DIR` 后，每个连接各写一个权限为 `0600` 的日志，认证和证书交互仍在对应的终端中进行。
+默认日志级别为 `warn`。用 `--log-level info` 查看每个应用的启动结果、连接退出状态和运行时间，用 `debug` 获取 FreeRDP 的详细诊断。指定 `--log-dir DIR` 后，共享会话写入一个权限为 `0600` 的日志，服务器拒绝启动时会记录应用序号和返回码。
 
 ## Windows 兼容范围
 
@@ -80,4 +109,4 @@ remoteapp-client open ./Calculator.rdp './Text Editor.rdp' \
 cargo test --locked --offline
 ```
 
-测试覆盖 FreeRDP 2/3 启动参数、Windows UTF-16 配置导入、多应用并发启动、单应用失败时的会话隔离、显示参数以及日志权限。
+测试覆盖 FreeRDP 2/3 启动参数、Windows UTF-16 配置导入、多个应用共用一个后端、连接配置一致性、显示参数以及日志权限。

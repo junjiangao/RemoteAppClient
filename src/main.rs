@@ -1,7 +1,6 @@
 mod backend;
 mod rdp;
 mod session;
-mod terminal;
 
 use backend::{Backend, Certificate, LogLevel, Performance, RunOptions};
 use session::{validate_value, Application, Gateway, Session};
@@ -35,8 +34,8 @@ Options:
   --help             Show help
   --version          Show version
 
-Multiple RemoteApps run in separate terminal windows with independent RDP
-connections. Passwords and certificate choices are handled by FreeRDP.
+Multiple RemoteApps share one RDP connection. Use the RemoteAppClient
+FreeRDP backend for batches. See README.md for installation instructions.
 ";
 
 fn main() {
@@ -62,6 +61,10 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             require_display()?;
             println!("Backend: {}", Backend::find()?.describe());
             println!("DISPLAY is set");
+            match Backend::find_batch() {
+                Ok(backend) => println!("Shared RemoteApp backend: {}", backend.describe()),
+                Err(err) => println!("Shared RemoteApp backend: {}", err),
+            }
         }
         Some(command @ ("connect" | "open")) => {
             let destination = args
@@ -89,25 +92,10 @@ fn connect(destination: OsString, args: &[OsString]) -> Result<i32, String> {
         .ok_or_else(|| "host must be valid UTF-8".to_owned())?;
     let mut session = Session::new(endpoint.parse()?);
     let mut options = apply_options(&mut session, true, args)?;
-    if options.apps.len() <= 1 {
-        session.app = options.apps.pop();
-        return run_session(&session, &options.backend);
+    if !options.apps.is_empty() {
+        session.app = Some(options.apps.remove(0));
     }
-
-    let jobs = options.apps.into_iter().map(|app| {
-        let mut command = vec!["connect".into(), destination.clone()];
-        command.extend(options.shared.iter().cloned());
-        command.extend(["--app".into(), app.program.clone().into()]);
-        if let Some(arguments) = app.arguments {
-            command.extend(["--app-args".into(), arguments.into()]);
-        }
-        terminal::Job {
-            title: app.program,
-            command,
-        }
-    });
-    require_display()?;
-    terminal::run(jobs, options.backend.log_level)
+    run_session(&session, &options.backend, &options.apps)
 }
 
 fn open(destination: OsString, args: &[OsString]) -> Result<i32, String> {
@@ -116,41 +104,41 @@ fn open(destination: OsString, args: &[OsString]) -> Result<i32, String> {
         .position(|arg| arg.as_os_str().as_bytes().starts_with(b"--"))
         .unwrap_or(args.len());
     let (additional_paths, options) = args.split_at(first_option);
-    if additional_paths.is_empty() {
-        let mut session = rdp::read(Path::new(&destination))?;
-        let options = apply_options(&mut session, false, options)?;
-        return run_session(&session, &options.backend);
+    let mut session = rdp::read(Path::new(&destination))?;
+    let run_options = apply_options(&mut session, false, options)?.backend;
+    let mut apps = Vec::new();
+    if !additional_paths.is_empty() && session.app.is_none() {
+        return Err("opening multiple files requires RemoteApp profiles".to_owned());
     }
-
-    let cwd = env::current_dir().map_err(|err| err.to_string())?;
-    let mut jobs = Vec::new();
-    let mut level = LogLevel::default();
-    for path in std::iter::once(&destination).chain(additional_paths) {
-        let path = cwd.join(path);
-        let mut session = rdp::read(&path)?;
-        level = apply_options(&mut session, false, options)?
-            .backend
-            .log_level;
-        let app = session.app.ok_or_else(|| {
-            format!(
-                "{}: opening multiple files requires RemoteApp profiles",
+    for path in additional_paths.iter().map(Path::new) {
+        let mut next = rdp::read(path)?;
+        apply_options(&mut next, false, options)?;
+        if !session.same_connection(&next) {
+            return Err(format!(
+                "{}: server, account, gateway and broker routing must match the first profile",
                 path.display()
-            )
-        })?;
-        let mut command = vec!["open".into(), path.into_os_string()];
-        command.extend_from_slice(options);
-        jobs.push(terminal::Job {
-            title: app.program,
-            command,
-        });
+            ));
+        }
+        apps.push(
+            next.app
+                .ok_or_else(|| format!("{}: expected a RemoteApp profile", path.display()))?,
+        );
     }
-    require_display()?;
-    terminal::run(jobs, level)
+    run_session(&session, &run_options, &apps)
 }
 
-fn run_session(session: &Session, options: &RunOptions) -> Result<i32, String> {
+fn run_session(
+    session: &Session,
+    options: &RunOptions,
+    additional_apps: &[Application],
+) -> Result<i32, String> {
     require_display()?;
-    let status = Backend::find()?.run(session, options)?;
+    let backend = if additional_apps.is_empty() {
+        Backend::find()?
+    } else {
+        Backend::find_batch()?
+    };
+    let status = backend.run(session, options, additional_apps)?;
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
@@ -167,7 +155,6 @@ fn require_display() -> Result<(), String> {
 struct Options {
     backend: RunOptions,
     apps: Vec<Application>,
-    shared: Vec<OsString>,
 }
 
 fn apply_options(
@@ -181,7 +168,6 @@ fn apply_options(
     let mut desktop_only = None;
 
     while let Some(option) = args.next() {
-        let start = arguments.len() - args.len() - 1;
         let option = option
             .to_str()
             .ok_or_else(|| "option name must be valid UTF-8".to_owned())?;
@@ -272,11 +258,6 @@ fn apply_options(
                 options.backend.log_dir = Some(Path::new(&directory).to_path_buf());
             }
             _ => return Err(format!("unknown option {}. See --help.", option)),
-        }
-        if direct && !matches!(option, "--app" | "--app-args") {
-            options
-                .shared
-                .extend_from_slice(&arguments[start..arguments.len() - args.len()]);
         }
     }
 

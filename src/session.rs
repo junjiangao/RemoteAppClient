@@ -21,6 +21,14 @@ impl Endpoint {
             None => self.host.clone(),
         }
     }
+
+    fn same_server(&self, other: &Self, default_port: u16) -> bool {
+        self.port.unwrap_or(default_port) == other.port.unwrap_or(default_port)
+            && match (self.host.parse::<IpAddr>(), other.host.parse::<IpAddr>()) {
+                (Ok(left), Ok(right)) => left == right,
+                _ => self.host.eq_ignore_ascii_case(&other.host),
+            }
+    }
 }
 
 impl FromStr for Endpoint {
@@ -145,6 +153,23 @@ impl Session {
             fullscreen: false,
             clipboard: false,
         }
+    }
+
+    pub fn same_connection(&self, other: &Self) -> bool {
+        let same_gateway = match (&self.gateway, &other.gateway) {
+            (Some(left), Some(right)) => {
+                left.endpoint.same_server(&right.endpoint, 443)
+                    && left.usage == right.usage
+                    && left.reuse_credentials == right.reuse_credentials
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        self.endpoint.same_server(&other.endpoint, 3389)
+            && self.user == other.user
+            && self.domain == other.domain
+            && self.load_balance_info == other.load_balance_info
+            && same_gateway
     }
 }
 

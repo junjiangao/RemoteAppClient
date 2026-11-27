@@ -1,6 +1,6 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -21,10 +21,24 @@ impl Fixture {
     }
 
     fn client(&self, version: &str) -> Command {
-        self.client_with_backend(&format!(
-                "#!/bin/sh\nif [ \"$1\" = /version ]; then\n  printf '%s\\n' 'This is FreeRDP version {}'\n  exit 0\nfi\nprintf '%s\\n' \"$@\"\nstat -c '%a' \"$1\"\ncat \"$1\"\nexit 27\n",
-                version
-            ))
+        let script = r#"#!/bin/sh
+set -eu
+case "$1" in
+    /remoteapp-batch-version) echo remoteapp-batch-v1; exit 0 ;;
+    /version) printf '%s\n' 'This is FreeRDP version VERSION_BANNER'; exit 0 ;;
+esac
+printf '%s\n' "$@"
+stat -c '%a' "$1"
+cat "$1"
+if [ -n "${REMOTEAPP_BATCH_MANIFEST:-}" ]; then
+    printf '%s\n' "$REMOTEAPP_BATCH_MANIFEST"
+    stat -c '%a' "$REMOTEAPP_BATCH_MANIFEST"
+    cat "$REMOTEAPP_BATCH_MANIFEST"
+    echo run >> "$MARKERS/backend-starts"
+fi
+exit 27
+"#;
+        self.client_with_backend(&script.replace("VERSION_BANNER", version))
     }
 
     fn script(&self, name: &str, source: &str) -> PathBuf {
@@ -156,49 +170,11 @@ fn rejects_remote_app_profile_missing_the_program() {
 }
 
 #[test]
-fn multiple_apps_start_concurrently_and_an_app_failure_leaves_its_sibling_running() {
+fn multiple_apps_use_one_backend_with_an_ordered_launch_queue() {
     let fixture = Fixture::new();
-    let terminal = fixture.script(
-        "terminal",
-        r#"#!/bin/sh
-set -eu
-test "$1" = -T
-test "$3" = -e
-title="$2"
-shift 3
-status=0
-"$@" || status=$?
-if [ "$title" = 'RemoteApp: ||first' ]; then
-    touch "$MARKERS/first-exited"
-fi
-exit "$status"
-"#,
-    );
     let logs = fixture.path.join("logs");
-    let mut client = fixture.client_with_backend(
-        r#"#!/bin/sh
-set -eu
-if [ "$1" = /version ]; then
-    echo 'This is FreeRDP version 2.0.0-dev5'
-    exit 0
-fi
-app=$(sed -n 's/^remoteapplicationprogram:s://p' "$1" | tr -d '\r')
-printf '%s\n' "$@" >> "$WLOG_FILEAPPENDER_OUTPUT_FILE_PATH/$WLOG_FILEAPPENDER_OUTPUT_FILE_NAME"
-cat "$1" >> "$WLOG_FILEAPPENDER_OUTPUT_FILE_PATH/$WLOG_FILEAPPENDER_OUTPUT_FILE_NAME"
-case "$app" in
-    '||first') marker=second-running; status=19 ;;
-    '||second') touch "$MARKERS/second-running"; marker=first-exited; status=0 ;;
-    *) exit 80 ;;
-esac
-for i in $(seq 1 100); do
-    if [ -f "$MARKERS/$marker" ]; then exit "$status"; fi
-    sleep 0.03
-done
-exit 81
-"#,
-    );
-    let output = client
-        .env("REMOTEAPP_TERMINAL", terminal)
+    let output = fixture
+        .client("2.0.0-dev5")
         .args([
             "connect",
             "rds.example.test",
@@ -210,6 +186,8 @@ exit 81
             "||second",
             "--app-args",
             "C:\\Second, Document.txt",
+            "--app",
+            "||第三项",
             "--load-balance-info",
             "tsv://MS Terminal Services Plugin.1.Collection",
             "--performance",
@@ -221,58 +199,44 @@ exit 81
         .arg(&logs)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let text = String::from_utf8(output.stderr).unwrap();
-    assert!(text.contains("exit status: 19"), "{}", text);
-    assert!(!text.contains("exit status: 81"), "{}", text);
-    let files = session_logs(&logs);
-    assert_eq!(files.len(), 2);
-    let first = files
-        .iter()
-        .find(|file| file.contains("remoteapplicationprogram:s:||first"))
-        .unwrap();
-    let second = files
-        .iter()
-        .find(|file| file.contains("remoteapplicationprogram:s:||second"))
-        .unwrap();
-    assert!(first.contains("remoteapplicationcmdline:s:--literal-first-argument"));
-    assert!(first.contains("exit status: 19"));
-    assert!(second.contains("remoteapplicationcmdline:s:C:\\Second, Document.txt"));
-    assert!(second.contains("exit status: 0"));
-    for file in files {
-        assert!(file.contains(
-            "/network:broadband-low\n+compression\n-wallpaper\n-menu-anims\n-window-drag\n"
-        ));
-        assert!(file.contains("/log-level:INFO\n"));
-        assert!(file.contains("loadbalanceinfo:s:tsv://MS Terminal Services Plugin.1.Collection"));
-    }
-}
-
-fn session_logs(directory: &Path) -> Vec<String> {
-    fs::read_dir(directory)
+    let launch = profile_and_args(output);
+    assert_eq!(
+        fs::read_to_string(fixture.path.join("backend-starts")).unwrap(),
+        "run\n"
+    );
+    assert!(launch.contains("remoteapplicationprogram:s:||first\r\n"));
+    assert!(launch.contains("remoteapplicationcmdline:s:--literal-first-argument\r\n"));
+    assert!(launch.contains("loadbalanceinfo:s:tsv://MS Terminal Services Plugin.1.Collection"));
+    assert!(launch.contains("/network:broadband-low\n"));
+    assert!(launch.contains("/log-level:INFO\n-auto-reconnect\n"));
+    let manifest = launch.lines().find(|line| line.ends_with("/apps")).unwrap();
+    assert!(!PathBuf::from(manifest).exists());
+    assert!(launch.ends_with("600\n||second\nC:\\Second, Document.txt\n||第三项\n\n"));
+    let files: Vec<_> = fs::read_dir(logs).unwrap().collect();
+    assert_eq!(files.len(), 1);
+    let log = files[0].as_ref().unwrap().path();
+    assert_eq!(
+        fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(fs::read_to_string(log)
         .unwrap()
-        .map(|entry| {
-            let path = entry.unwrap().path();
-            assert_eq!(
-                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-            fs::read_to_string(path).unwrap()
-        })
-        .collect()
+        .contains("shared RemoteApp session (3 apps)"));
 }
 
 #[test]
-fn multiple_imported_profiles_keep_their_own_remote_app_and_host() {
+fn imports_multiple_matching_profiles_into_one_session() {
     let fixture = Fixture::new();
     let first = fixture.path.join("First app.rdp");
     let second = fixture.path.join("Second app.rdp");
-    fs::write(&first, "full address:s:rds-one.test\nremoteapplicationmode:i:1\nremoteapplicationprogram:s:||one\n").unwrap();
-    fs::write(&second, "full address:s:rds-two.test\nremoteapplicationmode:i:1\nremoteapplicationprogram:s:||two\n").unwrap();
-    let terminal = fixture.script("terminal", "#!/bin/sh\nshift 3\nexec \"$@\"\n");
+    fs::write(
+        &first,
+        "full address:s:RDS.test\nremoteapplicationmode:i:1\nremoteapplicationprogram:s:||one\n",
+    )
+    .unwrap();
+    fs::write(&second, "full address:s:rds.test:3389\nremoteapplicationmode:i:1\nremoteapplicationprogram:s:||two\n").unwrap();
     let output = fixture
         .client("3.15.0")
-        .env("REMOTEAPP_TERMINAL", terminal)
         .current_dir(&fixture.path)
         .args([
             "open",
@@ -283,9 +247,50 @@ fn multiple_imported_profiles_keep_their_own_remote_app_and_host() {
         ])
         .output()
         .unwrap();
+    let launch = profile_and_args(output);
+    assert!(launch.contains("full address:s:RDS.test\r\n"));
+    assert!(launch.contains("remoteapplicationprogram:s:||one\r\n"));
+    assert!(launch.ends_with("600\n||two\n\n"));
+    assert!(!launch.contains("/network:"));
+}
+
+#[test]
+fn mismatched_profiles_fail_before_creating_a_connection() {
+    let fixture = Fixture::new();
+    let first = fixture.path.join("First app.rdp");
+    let second = fixture.path.join("Second app.rdp");
+    fs::write(
+        &first,
+        "full address:s:rds.test\nusername:s:alice\nremoteapplicationprogram:s:||one\n",
+    )
+    .unwrap();
+    fs::write(
+        &second,
+        "full address:s:rds.test\nusername:s:bob\nremoteapplicationprogram:s:||two\n",
+    )
+    .unwrap();
+    let output = fixture
+        .client("3.15.0")
+        .arg("open")
+        .arg(first)
+        .arg(second)
+        .output()
+        .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("full address:s:rds-one.test\r\nremoteapplicationmode:i:1\r\nremoteapplicationprogram:s:||one\r\n"));
-    assert!(stdout.contains("full address:s:rds-two.test\r\nremoteapplicationmode:i:1\r\nremoteapplicationprogram:s:||two\r\n"));
-    assert!(!stdout.contains("/network:"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("must match the first profile"));
+    assert!(!fixture.path.join("backend-starts").exists());
+}
+
+#[test]
+fn unmodified_backend_is_rejected_for_multiple_apps() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .client_with_backend("#!/bin/sh\necho 'This is FreeRDP version 3.15.0'\n")
+        .args(["connect", "rds.test", "--app", "||one", "--app", "||two"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("lacks the shared RemoteApp extension")
+    );
 }
