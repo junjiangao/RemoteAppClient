@@ -1,12 +1,12 @@
 use crate::{rdp, session::Session};
 use std::env;
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Certificate {
@@ -14,6 +14,62 @@ pub enum Certificate {
     Prompt,
     Strict,
     Tofu,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Performance {
+    #[default]
+    Balanced,
+    LowBandwidth,
+    Compatibility,
+}
+
+impl Performance {
+    fn arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::Balanced => &["/network:auto", "+compression", "-wallpaper", "-menu-anims"],
+            Self::LowBandwidth => &[
+                "/network:broadband-low",
+                "+compression",
+                "-wallpaper",
+                "-menu-anims",
+                "-window-drag",
+            ],
+            Self::Compatibility => &[],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum LogLevel {
+    Error,
+    #[default]
+    Warn,
+    Info,
+    Debug,
+}
+
+impl LogLevel {
+    fn setting(self) -> &'static str {
+        match self {
+            Self::Error => "ERROR",
+            Self::Warn => "WARN",
+            Self::Info => "INFO",
+            Self::Debug => "DEBUG",
+        }
+    }
+
+    pub fn show_lifecycle(self) -> bool {
+        matches!(self, Self::Info | Self::Debug)
+    }
+}
+
+#[derive(Default)]
+pub struct RunOptions {
+    pub certificate: Certificate,
+    pub performance: Performance,
+    pub log_level: LogLevel,
+    pub log_dir: Option<PathBuf>,
 }
 
 pub struct Backend {
@@ -84,15 +140,51 @@ impl Backend {
         )
     }
 
-    pub fn run(&self, session: &Session, certificate: Certificate) -> Result<ExitStatus, String> {
+    pub fn run(&self, session: &Session, options: &RunOptions) -> Result<ExitStatus, String> {
         let profile = PrivateProfile::new(session)
             .map_err(|err| format!("could not prepare session profile: {}", err))?;
-        self.command(&profile.path(), session, certificate)
-            .status()
-            .map_err(|err| format!("could not start {}: {}", self.describe(), err))
+        let mut command = self.command(&profile.path(), session, options);
+        let mut log = options
+            .log_dir
+            .as_deref()
+            .map(|directory| FileLog::new(directory, &profile.id, &mut command))
+            .transpose()
+            .map_err(|err| format!("could not prepare session log: {}", err))?;
+        let started_at = Instant::now();
+        let label = match &session.app {
+            Some(app) => format!("RemoteApp {:?}", app.program),
+            None => "desktop".to_owned(),
+        };
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let message = format!("could not start {}: {}", self.describe(), err);
+                log_event(&mut log, true, &label, &message);
+                return Err(message);
+            }
+        };
+        let start = format!("started {} (pid {})", self.describe(), child.id());
+        log_event(&mut log, options.log_level.show_lifecycle(), &label, &start);
+        let status = child.wait().map_err(|err| {
+            let message = format!("could not wait for FreeRDP: {}", err);
+            log_event(&mut log, true, &label, &message);
+            message
+        })?;
+        let end = format!(
+            "ended after {:.1}s ({})",
+            started_at.elapsed().as_secs_f64(),
+            status
+        );
+        log_event(
+            &mut log,
+            !status.success() || options.log_level.show_lifecycle(),
+            &label,
+            &end,
+        );
+        Ok(status)
     }
 
-    fn command(&self, profile: &Path, session: &Session, certificate: Certificate) -> Command {
+    fn command(&self, profile: &Path, session: &Session, options: &RunOptions) -> Command {
         let mut command = Command::new(&self.executable);
         command.arg(profile);
         command.arg(if session.clipboard {
@@ -103,7 +195,7 @@ impl Backend {
         if session.fullscreen {
             command.arg("/f");
         }
-        match (self.major, certificate) {
+        match (self.major, options.certificate) {
             (_, Certificate::Prompt) => {}
             (2, Certificate::Strict) => {
                 command.arg("/cert-deny");
@@ -118,6 +210,9 @@ impl Backend {
                 command.arg("/cert:tofu");
             }
         }
+        command
+            .args(options.performance.arguments())
+            .arg(format!("/log-level:{}", options.log_level.setting()));
         command
     }
 }
@@ -138,6 +233,7 @@ fn version_number(banner: &str) -> Option<(u8, &str)> {
 
 struct PrivateProfile {
     directory: PathBuf,
+    id: String,
 }
 
 impl PrivateProfile {
@@ -146,9 +242,10 @@ impl PrivateProfile {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let directory = env::temp_dir().join(format!("remoteapp-{}-{}", std::process::id(), stamp));
+        let id = format!("remoteapp-{}-{}", std::process::id(), stamp);
+        let directory = env::temp_dir().join(&id);
         DirBuilder::new().mode(0o700).create(&directory)?;
-        let profile = Self { directory };
+        let profile = Self { directory, id };
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -160,6 +257,51 @@ impl PrivateProfile {
 
     fn path(&self) -> PathBuf {
         self.directory.join("session.rdp")
+    }
+}
+
+struct FileLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl FileLog {
+    fn new(directory: &Path, id: &str, command: &mut Command) -> io::Result<Self> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)?;
+        let name = format!("{}.log", id);
+        let path = directory.join(&name);
+        let file = OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        command
+            .env("WLOG_APPENDER", "FILE")
+            .env("WLOG_FILEAPPENDER_OUTPUT_FILE_PATH", directory)
+            .env("WLOG_FILEAPPENDER_OUTPUT_FILE_NAME", name);
+        Ok(Self { path, file })
+    }
+}
+
+fn log_event(log: &mut Option<FileLog>, show: bool, label: &str, message: &str) {
+    if let Some(log) = log {
+        let line = format!("[remoteapp-client] {}: {}\n", label, message);
+        if let Err(err) = log.file.write_all(line.as_bytes()) {
+            eprintln!("remoteapp-client: {}: {}", log.path.display(), err);
+        }
+        if show {
+            eprintln!(
+                "remoteapp-client: {}: {} [log: {}]",
+                label,
+                message,
+                log.path.display()
+            );
+        }
+    } else if show {
+        eprintln!("remoteapp-client: {}: {}", label, message);
     }
 }
 

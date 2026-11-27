@@ -1,38 +1,42 @@
 mod backend;
 mod rdp;
 mod session;
+mod terminal;
 
-use backend::{Backend, Certificate};
+use backend::{Backend, Certificate, LogLevel, Performance, RunOptions};
 use session::{validate_value, Application, Gateway, Session};
 use std::env;
 use std::ffi::OsString;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::{ffi::OsStrExt, process::ExitStatusExt};
 use std::path::Path;
 
 const HELP: &str = "RemoteAppClient — Windows Remote Desktop and RemoteApp for Linux
 
 Usage:
   remoteapp-client connect HOST[:PORT] [OPTIONS]
-  remoteapp-client open FILE.rdp [OPTIONS]
+  remoteapp-client open FILE.rdp [FILE.rdp ...] [OPTIONS]
   remoteapp-client doctor
 
 Options:
   --user USER         Account name, DOMAIN\\USER, or user@domain
   --domain DOMAIN     Domain for an unqualified account name
   --gateway HOST      Route through an RD Gateway (optional port)
-  --app PROGRAM       Published alias (such as '||calc') or Windows path
-  --app-args ARGS     Arguments for the published app (requires --app)
+  --load-balance-info TOKEN  Use the RD Connection Broker routing token
+  --app PROGRAM       Published alias or Windows path. Repeat to run multiple apps
+  --app-args ARGS     Arguments for the preceding --app
   --size WIDTHxHEIGHT Desktop dimensions, for example 1280x800
   --fullscreen       Start the desktop in fullscreen mode
   --windowed         Override fullscreen in an imported profile
   --clipboard        Enable clipboard sharing for this session
   --cert POLICY      prompt (default), strict, or tofu
+  --performance MODE balanced (default), low-bandwidth, or compatibility
+  --log-level LEVEL  error, warn (default), info, or debug
+  --log-dir DIR      Write separate FreeRDP logs for each session
   --help             Show help
   --version          Show version
 
-Use 'connect --app' to start an individual published app. 'open' reads the
-application and connection settings from an existing RDP profile.
-Passwords and interactive certificate choices are handled by FreeRDP.
+Multiple RemoteApps run in separate terminal windows with independent RDP
+connections. Passwords and certificate choices are handled by FreeRDP.
 ";
 
 fn main() {
@@ -67,26 +71,89 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
                 print!("{}", HELP);
                 return Ok(0);
             }
-            let direct = command == "connect";
-            let mut session = if direct {
-                let endpoint = destination
-                    .to_str()
-                    .ok_or_else(|| "host must be valid UTF-8".to_owned())?;
-                Session::new(endpoint.parse()?)
+            let arguments: Vec<_> = args.collect();
+            return if command == "connect" {
+                connect(destination, &arguments)
             } else {
-                rdp::read(Path::new(&destination))?
+                open(destination, &arguments)
             };
-            let certificate = apply_options(&mut session, direct, args)?;
-            require_display()?;
-            let backend = Backend::find()?;
-            let status = backend.run(&session, certificate)?;
-            return Ok(status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
         }
         _ => return Err("unknown command. See --help.".to_owned()),
     }
     Ok(0)
+}
+
+fn connect(destination: OsString, args: &[OsString]) -> Result<i32, String> {
+    let endpoint = destination
+        .to_str()
+        .ok_or_else(|| "host must be valid UTF-8".to_owned())?;
+    let mut session = Session::new(endpoint.parse()?);
+    let mut options = apply_options(&mut session, true, args)?;
+    if options.apps.len() <= 1 {
+        session.app = options.apps.pop();
+        return run_session(&session, &options.backend);
+    }
+
+    let jobs = options.apps.into_iter().map(|app| {
+        let mut command = vec!["connect".into(), destination.clone()];
+        command.extend(options.shared.iter().cloned());
+        command.extend(["--app".into(), app.program.clone().into()]);
+        if let Some(arguments) = app.arguments {
+            command.extend(["--app-args".into(), arguments.into()]);
+        }
+        terminal::Job {
+            title: app.program,
+            command,
+        }
+    });
+    require_display()?;
+    terminal::run(jobs, options.backend.log_level)
+}
+
+fn open(destination: OsString, args: &[OsString]) -> Result<i32, String> {
+    let first_option = args
+        .iter()
+        .position(|arg| arg.as_os_str().as_bytes().starts_with(b"--"))
+        .unwrap_or(args.len());
+    let (additional_paths, options) = args.split_at(first_option);
+    if additional_paths.is_empty() {
+        let mut session = rdp::read(Path::new(&destination))?;
+        let options = apply_options(&mut session, false, options)?;
+        return run_session(&session, &options.backend);
+    }
+
+    let cwd = env::current_dir().map_err(|err| err.to_string())?;
+    let mut jobs = Vec::new();
+    let mut level = LogLevel::default();
+    for path in std::iter::once(&destination).chain(additional_paths) {
+        let path = cwd.join(path);
+        let mut session = rdp::read(&path)?;
+        level = apply_options(&mut session, false, options)?
+            .backend
+            .log_level;
+        let app = session.app.ok_or_else(|| {
+            format!(
+                "{}: opening multiple files requires RemoteApp profiles",
+                path.display()
+            )
+        })?;
+        let mut command = vec!["open".into(), path.into_os_string()];
+        command.extend_from_slice(options);
+        jobs.push(terminal::Job {
+            title: app.program,
+            command,
+        });
+    }
+    require_display()?;
+    terminal::run(jobs, level)
+}
+
+fn run_session(session: &Session, options: &RunOptions) -> Result<i32, String> {
+    require_display()?;
+    let status = Backend::find()?.run(session, options)?;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
 }
 
 fn require_display() -> Result<(), String> {
@@ -96,35 +163,44 @@ fn require_display() -> Result<(), String> {
     }
 }
 
+#[derive(Default)]
+struct Options {
+    backend: RunOptions,
+    apps: Vec<Application>,
+    shared: Vec<OsString>,
+}
+
 fn apply_options(
     session: &mut Session,
     direct: bool,
-    mut args: impl Iterator<Item = OsString>,
-) -> Result<Certificate, String> {
-    let mut certificate = Certificate::default();
-    let mut program = None;
-    let mut app_args = None;
+    arguments: &[OsString],
+) -> Result<Options, String> {
+    let mut options = Options::default();
+    let mut args = arguments.iter();
+    let mut pending_app_args = None;
     let mut desktop_only = None;
 
     while let Some(option) = args.next() {
+        let start = arguments.len() - args.len() - 1;
         let option = option
             .to_str()
             .ok_or_else(|| "option name must be valid UTF-8".to_owned())?;
         let mut value = || {
             let value = args
                 .next()
-                .and_then(|value| value.into_string().ok())
+                .and_then(|value| value.to_str())
                 .ok_or_else(|| format!("{} requires a UTF-8 value", option))?;
-            validate_value(option, &value)?;
+            validate_value(option, value)?;
             if value.trim().is_empty() {
                 return Err(format!("{} requires a nonempty value", option));
             }
-            Ok::<_, String>(value)
+            Ok::<_, String>(value.to_owned())
         };
 
         match option {
             "--user" => session.user = Some(value()?),
             "--domain" => session.domain = Some(value()?),
+            "--load-balance-info" => session.load_balance_info = Some(value()?),
             "--gateway" => {
                 session.gateway = Some(Gateway {
                     endpoint: value()?
@@ -134,8 +210,19 @@ fn apply_options(
                     reuse_credentials: None,
                 })
             }
-            "--app" if direct => program = Some(value()?),
-            "--app-args" if direct => app_args = Some(value()?),
+            "--app" if direct => options.apps.push(Application {
+                program: value()?,
+                arguments: pending_app_args.take(),
+                name: None,
+            }),
+            "--app-args" if direct => {
+                let value = value()?;
+                if let Some(app) = options.apps.last_mut() {
+                    app.arguments = Some(value);
+                } else {
+                    pending_app_args = Some(value);
+                }
+            }
             "--app" | "--app-args" => return Err(format!("{} is available with connect", option)),
             "--size" => {
                 session.size = Some(value()?.parse()?);
@@ -151,29 +238,56 @@ fn apply_options(
             }
             "--clipboard" => session.clipboard = true,
             "--cert" => {
-                certificate = match value()?.as_str() {
+                options.backend.certificate = match value()?.as_str() {
                     "prompt" => Certificate::Prompt,
                     "strict" => Certificate::Strict,
                     "tofu" => Certificate::Tofu,
                     _ => return Err("--cert requires prompt, strict, or tofu".to_owned()),
                 };
             }
+            "--performance" => {
+                options.backend.performance = match value()?.as_str() {
+                    "balanced" => Performance::Balanced,
+                    "low-bandwidth" => Performance::LowBandwidth,
+                    "compatibility" => Performance::Compatibility,
+                    _ => {
+                        return Err(
+                            "--performance requires balanced, low-bandwidth, or compatibility"
+                                .to_owned(),
+                        )
+                    }
+                };
+            }
+            "--log-level" => {
+                options.backend.log_level = match value()?.as_str() {
+                    "error" => LogLevel::Error,
+                    "warn" => LogLevel::Warn,
+                    "info" => LogLevel::Info,
+                    "debug" => LogLevel::Debug,
+                    _ => return Err("--log-level requires error, warn, info, or debug".to_owned()),
+                };
+            }
+            "--log-dir" => {
+                let directory = value()?;
+                options.backend.log_dir = Some(Path::new(&directory).to_path_buf());
+            }
             _ => return Err(format!("unknown option {}. See --help.", option)),
+        }
+        if direct && !matches!(option, "--app" | "--app-args") {
+            options
+                .shared
+                .extend_from_slice(&arguments[start..arguments.len() - args.len()]);
         }
     }
 
-    if let Some(program) = program {
-        session.app = Some(Application {
-            program,
-            arguments: app_args,
-            name: None,
-        });
-    } else if app_args.is_some() {
+    if pending_app_args.is_some() {
         return Err("--app-args requires --app".to_owned());
     }
 
-    if let (Some(_), Some(option)) = (&session.app, desktop_only) {
-        return Err(format!("{} is available for desktop sessions", option));
+    if session.app.is_some() || !options.apps.is_empty() {
+        if let Some(option) = desktop_only {
+            return Err(format!("{} is available for desktop sessions", option));
+        }
     }
-    Ok(certificate)
+    Ok(options)
 }
