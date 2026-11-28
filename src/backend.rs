@@ -1,6 +1,7 @@
 use crate::{
     rdp,
-    session::{Application, Session},
+    session::Session,
+    shared::{Owner, QUEUE_ENV},
 };
 use std::env;
 use std::ffi::OsString;
@@ -10,8 +11,6 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-const BATCH_MANIFEST: &str = "REMOTEAPP_BATCH_MANIFEST";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Certificate {
@@ -71,10 +70,20 @@ impl LogLevel {
 
 #[derive(Default)]
 pub struct RunOptions {
-    pub certificate: Certificate,
+    pub certificate: Option<Certificate>,
     pub performance: Performance,
     pub log_level: LogLevel,
     pub log_dir: Option<PathBuf>,
+}
+
+impl RunOptions {
+    pub fn certificate_policy(&self) -> &'static str {
+        match self.certificate.unwrap_or_default() {
+            Certificate::Prompt => "prompt",
+            Certificate::Strict => "strict",
+            Certificate::Tofu => "tofu",
+        }
+    }
 }
 
 pub struct Backend {
@@ -88,7 +97,7 @@ impl Backend {
         Self::select(false)
     }
 
-    pub fn find_batch() -> Result<Self, String> {
+    pub fn find_shared() -> Result<Self, String> {
         Self::select(true)
     }
 
@@ -121,11 +130,11 @@ impl Backend {
         let label = executable.to_string_lossy();
         if batch {
             let output = Command::new(&executable)
-                .env_remove(BATCH_MANIFEST)
-                .arg("/remoteapp-batch-version")
+                .env_remove(QUEUE_ENV)
+                .arg("/remoteapp-session-version")
                 .output()
                 .map_err(|err| format!("{}: {}", label, err))?;
-            if !output.status.success() || output.stdout != b"remoteapp-batch-v1\n" {
+            if !output.status.success() || output.stdout != b"remoteapp-session-v2\n" {
                 return Err(format!(
                     "{} lacks the shared RemoteApp extension. See README.md.",
                     label
@@ -133,7 +142,7 @@ impl Backend {
             }
         }
         let output = Command::new(&executable)
-            .env_remove(BATCH_MANIFEST)
+            .env_remove(QUEUE_ENV)
             .arg("/version")
             .output()
             .map_err(|err| format!("{}: {}", label, err))?;
@@ -178,16 +187,15 @@ impl Backend {
         &self,
         session: &Session,
         options: &RunOptions,
-        additional_apps: &[Application],
+        mut owner: Option<Owner>,
     ) -> Result<ExitStatus, String> {
         let profile = PrivateProfile::new(session)
             .map_err(|err| format!("could not prepare session profile: {}", err))?;
         let mut command = self.command(&profile.path(), session, options);
-        if !additional_apps.is_empty() {
-            validate_app_lengths(session.app.as_ref().ok_or("missing first RemoteApp")?)?;
-            let manifest = profile.write_batch(additional_apps)?;
+        if let Some(owner) = &owner {
+            owner.configure(&mut command);
             // Reconnecting would otherwise replay the initial application.
-            command.env(BATCH_MANIFEST, manifest).arg("-auto-reconnect");
+            command.arg("-auto-reconnect");
         }
         let mut log = options
             .log_dir
@@ -197,12 +205,7 @@ impl Backend {
             .map_err(|err| format!("could not prepare session log: {}", err))?;
         let started_at = Instant::now();
         let label = match &session.app {
-            Some(_) if !additional_apps.is_empty() => {
-                format!(
-                    "shared RemoteApp session ({} apps)",
-                    additional_apps.len() + 1
-                )
-            }
+            Some(_) if owner.is_some() => "shared RemoteApp session".to_owned(),
             Some(app) => format!("RemoteApp {:?}", app.program),
             None => "desktop".to_owned(),
         };
@@ -214,6 +217,9 @@ impl Backend {
                 return Err(message);
             }
         };
+        if let Some(owner) = &mut owner {
+            owner.started();
+        }
         let start = format!("started {} (pid {})", self.describe(), child.id());
         log_event(&mut log, options.log_level.show_lifecycle(), &label, &start);
         let status = child.wait().map_err(|err| {
@@ -221,6 +227,9 @@ impl Backend {
             log_event(&mut log, true, &label, &message);
             message
         })?;
+        if let Some(owner) = owner {
+            owner.finished();
+        }
         let end = format!(
             "ended after {:.1}s ({})",
             started_at.elapsed().as_secs_f64(),
@@ -237,7 +246,8 @@ impl Backend {
 
     fn command(&self, profile: &Path, session: &Session, options: &RunOptions) -> Command {
         let mut command = Command::new(&self.executable);
-        command.env_remove(BATCH_MANIFEST);
+        command.env_remove(QUEUE_ENV);
+        command.env_remove("REMOTEAPP_BATCH_MANIFEST");
         command.arg(profile);
         command.arg(if session.clipboard {
             "+clipboard"
@@ -247,7 +257,7 @@ impl Backend {
         if session.fullscreen {
             command.arg("/f");
         }
-        match (self.major, options.certificate) {
+        match (self.major, options.certificate.unwrap_or_default()) {
             (_, Certificate::Prompt) => {}
             (2, Certificate::Strict) => {
                 command.arg("/cert-deny");
@@ -305,25 +315,6 @@ impl PrivateProfile {
     fn path(&self) -> PathBuf {
         self.directory.join("session.rdp")
     }
-
-    fn manifest(&self) -> PathBuf {
-        self.directory.join("apps")
-    }
-
-    fn write_batch(&self, apps: &[Application]) -> Result<PathBuf, String> {
-        let mut manifest = String::new();
-        for app in apps {
-            validate_app_lengths(app)?;
-            manifest.push_str(&app.program);
-            manifest.push('\n');
-            manifest.push_str(app.arguments.as_deref().unwrap_or(""));
-            manifest.push('\n');
-        }
-        let path = self.manifest();
-        write_private(&path, manifest.as_bytes())
-            .map_err(|err| format!("could not prepare shared RemoteApp queue: {}", err))?;
-        Ok(path)
-    }
 }
 
 fn write_private(path: &Path, content: &[u8]) -> io::Result<()> {
@@ -333,24 +324,6 @@ fn write_private(path: &Path, content: &[u8]) -> io::Result<()> {
         .mode(0o600)
         .open(path)?
         .write_all(content)
-}
-
-fn validate_app_lengths(app: &Application) -> Result<(), String> {
-    // MS-RDPERP 2.2.2.3.1 measures the limits in UTF-16 bytes.
-    if app.program.encode_utf16().count() > 260 {
-        return Err("RemoteApp program exceeds 260 UTF-16 code units".to_owned());
-    }
-    if app
-        .arguments
-        .as_deref()
-        .unwrap_or("")
-        .encode_utf16()
-        .count()
-        > 8000
-    {
-        return Err("RemoteApp arguments exceed 8000 UTF-16 code units".to_owned());
-    }
-    Ok(())
 }
 
 struct FileLog {
@@ -400,7 +373,6 @@ fn log_event(log: &mut Option<FileLog>, show: bool, label: &str, message: &str) 
 
 impl Drop for PrivateProfile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.manifest());
         let _ = fs::remove_file(self.path());
         let _ = fs::remove_dir(&self.directory);
     }

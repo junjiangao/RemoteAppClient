@@ -10,7 +10,7 @@
 | Debian 13 | `freerdp3-x11` | `xfreerdp3` |
 | 其他发行版 | FreeRDP 2.x 或 3.x 的 X11 客户端 | `xfreerdp` 或 `xfreerdp3` |
 
-在对应发行版的软件源中安装后端。比如在 Debian 10–12 上使用 `sudo apt install freerdp2-x11`，在 Debian 13 上改用 `sudo apt install freerdp3-x11`。Debian 10 的软件包已归档。
+发行版 FreeRDP 可用于完整桌面和 `--standalone` 单应用。共享会话使用下文的 `xfreerdp-remoteapp` 后端。Debian 10 的软件包已归档。
 
 构建需要 Rust 1.63 或更新版本和系统链接器。项目无第三方 Rust 依赖，可离线构建。若要把 GNU/Linux 构建产物部署到 Debian 10，请在 Debian 10 或 glibc 2.28 构建环境中编译。
 
@@ -20,7 +20,7 @@ install -Dm755 target/release/remoteapp-client ~/.local/bin/remoteapp-client
 ~/.local/bin/remoteapp-client doctor
 ```
 
-以下示例假定 `~/.local/bin` 已加入 `PATH`。客户端优先发现 `xfreerdp3`，再尝试 `xfreerdp`。如需选定后端，可设置 `REMOTEAPP_FREERDP=/absolute/path/to/xfreerdp`。
+以下示例假定 `~/.local/bin` 已加入 `PATH`。如需选定后端，可设置 `REMOTEAPP_FREERDP=/absolute/path/to/xfreerdp`。
 
 ## 连接
 
@@ -28,8 +28,8 @@ install -Dm755 target/release/remoteapp-client ~/.local/bin/remoteapp-client
 # 完整 Windows 桌面
 remoteapp-client connect pc.example.net --user 'CONTOSO\alice' --size 1280x800
 
-# 独立窗口打开已经发布的 RemoteApp
-remoteapp-client connect rds.example.net --user alice --app '||calc'
+# 使用发行版 FreeRDP 打开单个应用
+remoteapp-client app rds.example.net calc -u alice --standalone
 
 # 打开从 RD Web 或微软客户端取得的连接文件
 remoteapp-client open ./PublishedApp.rdp
@@ -42,21 +42,28 @@ remoteapp-client connect pc.example.net --gateway rdgw.example.net --cert strict
 
 `open` 读取 UTF-8 或带 BOM 的 UTF-16 配置，导入地址、账号、域、应用、桌面尺寸、网关和连接代理路由信息。密码、设备重定向、证书策略以及 FreeRDP 专有选项由本机客户端策略决定。剪贴板默认关闭，可用 `--clipboard` 对当前会话开启。密码交互由 FreeRDP 处理。证书默认由 FreeRDP 交互确认，也可用 `--cert strict` 拒绝未验证证书，或用 `--cert tofu` 记录首次信任。
 
-## 在同一会话中运行多个 RemoteApp
+## 单独或批量启动 RemoteApp 并共享会话
 
 ```sh
-remoteapp-client connect rds.example.net --user alice \
-  --app '||calc' --app '||notepad' --app-args 'C:\Notes.txt'
+# 在一个终端首次启动
+remoteapp-client app rds.example.net calc -u alice
 
-remoteapp-client open ./Calculator.rdp './Text Editor.rdp' \
-  --performance low-bandwidth --log-dir "$HOME/.local/state/remoteapp-client"
+# 在另一个终端随时追加一个或多个应用
+remoteapp-client app rds.example.net notepad -u alice --args 'C:\Notes.txt'
+remoteapp-client app rds.example.net paint wordpad -u alice
+
+# 用 .rdp 保存服务器、账号和路由，也可以打开应用自带的 .rdp
+remoteapp-client app --profile ./Work.rdp calc notepad
+remoteapp-client open ./Calculator.rdp './Text Editor.rdp'
 ```
 
-一次命令只建立一条 RDP 连接。认证完成后，客户端在同一个 RAIL 通道上依次请求启动各应用。每个应用在独立窗口里运行，关闭某个窗口不会主动断开连接，服务器拒绝某个应用后仍会尝试启动其余应用。多个 `.rdp` 文件的服务器、账号、网关和连接代理路由必须一致。每次命令建立自己的会话，连接断开时会影响该会话内所有窗口。
+首次命令在当前终端建立 RDP 会话并处理认证。后续命令按服务器、账号、网关、连接代理路由和本地 X11 显示环境匹配会话，提交启动请求后返回。首次命令跟随会话运行。多个 `.rdp` 文件在同一次打开时需使用相同的连接设置。应用以独立窗口运行，服务器拒绝某个应用后会继续处理队列。会话断开时该会话内的窗口会一起关闭。
+
+`app` 接受发布别名和 Windows 路径，普通别名自动加上 `||`。用 `-u`、`-d`、`-g` 指定账号、域和网关。`--args` 接收前一个应用的 Windows 命令行字符串。`connect --app` 与 `--app-args` 写法仍可使用。剪贴板、性能和日志选项由首次连接确定，应用实际是否启动请查看会话日志。
 
 ### 构建共享会话后端
 
-单应用和桌面连接可继续使用发行版的 FreeRDP。批量模式需要带仓库中 RAIL 启动队列扩展的 FreeRDP X11 后端。下例使用 FreeRDP 2.11.7，适用于 Debian 10，也可使用已验证的 FreeRDP 3.15.0 源码。先下载并解压 [FreeRDP 源码](https://github.com/FreeRDP/FreeRDP/releases)。
+共享模式需要重新构建带 RAIL 启动队列扩展的 FreeRDP X11 后端。下例使用 FreeRDP 2.11.7，适用于 Debian 10，也可使用已验证的 FreeRDP 3.15.0 源码。升级时请重新解压一份干净的 [FreeRDP 源码](https://github.com/FreeRDP/FreeRDP/releases)。
 
 ```sh
 sudo apt install build-essential cmake pkg-config python3 libssl-dev zlib1g-dev \
@@ -79,11 +86,11 @@ mkdir -p "$HOME/.local/bin"
 # FreeRDP 3 的构建产物可能名为 xfreerdp3
 backend="$prefix/bin/xfreerdp3"
 [ -x "$backend" ] || backend="$prefix/bin/xfreerdp"
-ln -s "$backend" "$HOME/.local/bin/xfreerdp-remoteapp"
+ln -sfn "$backend" "$HOME/.local/bin/xfreerdp-remoteapp"
 remoteapp-client doctor
 ```
 
-也可用 `REMOTEAPP_FREERDP` 指定编译后的可执行文件。批量模式在启动连接前检查后端能力。应用启动由微软 [RAIL Client Execute](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/98a6e3c3-c2a9-42cc-ad91-0d9a6c211138) 和 [Execute Result](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/e17375d3-cc99-43b3-8a22-192a816647b5) 完成。
+也可用 `REMOTEAPP_FREERDP` 指定编译后的可执行文件。应用启动由微软 [RAIL Client Execute](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/98a6e3c3-c2a9-42cc-ad91-0d9a6c211138) 和 [Execute Result](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/e17375d3-cc99-43b3-8a22-192a816647b5) 完成。
 
 ## 显示性能和日志
 
@@ -109,4 +116,4 @@ remoteapp-client doctor
 cargo test --locked --offline
 ```
 
-测试覆盖 FreeRDP 2/3 启动参数、Windows UTF-16 配置导入、多个应用共用一个后端、连接配置一致性、显示参数以及日志权限。
+测试覆盖 FreeRDP 2/3 启动参数、Windows UTF-16 配置导入、并发首次启动、后续单独和批量提交、连接配置一致性、显示参数以及日志权限。

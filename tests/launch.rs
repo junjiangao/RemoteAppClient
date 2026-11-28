@@ -1,7 +1,8 @@
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Fixture {
@@ -17,6 +18,7 @@ impl Fixture {
             NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         Self { path }
     }
 
@@ -24,17 +26,30 @@ impl Fixture {
         let script = r#"#!/bin/sh
 set -eu
 case "$1" in
-    /remoteapp-batch-version) echo remoteapp-batch-v1; exit 0 ;;
+    /remoteapp-session-version) echo remoteapp-session-v2; exit 0 ;;
     /version) printf '%s\n' 'This is FreeRDP version VERSION_BANNER'; exit 0 ;;
 esac
 printf '%s\n' "$@"
 stat -c '%a' "$1"
 cat "$1"
-if [ -n "${REMOTEAPP_BATCH_MANIFEST:-}" ]; then
-    printf '%s\n' "$REMOTEAPP_BATCH_MANIFEST"
-    stat -c '%a' "$REMOTEAPP_BATCH_MANIFEST"
-    cat "$REMOTEAPP_BATCH_MANIFEST"
+if [ -n "${REMOTEAPP_LAUNCH_QUEUE:-}" ]; then
+    printf 'queue:%s\n' "$REMOTEAPP_LAUNCH_QUEUE"
+    if [ -f "$REMOTEAPP_LAUNCH_QUEUE/0" ]; then
+        stat -c '%a' "$REMOTEAPP_LAUNCH_QUEUE/0"
+        cat "$REMOTEAPP_LAUNCH_QUEUE/0"
+    fi
     echo run >> "$MARKERS/backend-starts"
+    printf '%s\n' "$REMOTEAPP_LAUNCH_QUEUE" > "$MARKERS/active-queue"
+    if [ "${HOLD_REMOTEAPP:-}" = 1 ]; then
+        for i in $(seq 1 500); do
+            if [ -f "$MARKERS/release-backend" ]; then
+                touch "$MARKERS/backend-released"
+                exit 0
+            fi
+            sleep 0.02
+        done
+        exit 88
+    fi
 fi
 exit 27
 "#;
@@ -43,20 +58,52 @@ exit 27
 
     fn script(&self, name: &str, source: &str) -> PathBuf {
         let path = self.path.join(name);
-        fs::write(&path, source).unwrap();
+        // The writer belongs to its own process, so a concurrent test fork
+        // cannot inherit a writable descriptor for the executable fixture.
+        let mut writer = Command::new("sh")
+            .args(["-c", "cat > \"$1\"", "fixture-writer"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(source.as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         path
     }
 
     fn client_with_backend(&self, script: &str) -> Command {
         let backend = self.script("xfreerdp", script);
+        self.command(&backend)
+    }
+
+    fn command(&self, backend: &std::path::Path) -> Command {
         let mut client = Command::new(env!("CARGO_BIN_EXE_remoteapp-client"));
         client
             .env("REMOTEAPP_FREERDP", backend)
             .env("TMPDIR", &self.path)
+            .env("XDG_RUNTIME_DIR", &self.path)
             .env("MARKERS", &self.path)
             .env("DISPLAY", ":123");
         client
+    }
+
+    fn active_queue(&self) -> PathBuf {
+        let marker = self.path.join("active-queue");
+        for _ in 0..200 {
+            if let Ok(contents) = fs::read_to_string(&marker) {
+                if !contents.trim().is_empty() {
+                    return PathBuf::from(contents.trim());
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the test backend did not start");
     }
 }
 
@@ -209,8 +256,11 @@ fn multiple_apps_use_one_backend_with_an_ordered_launch_queue() {
     assert!(launch.contains("loadbalanceinfo:s:tsv://MS Terminal Services Plugin.1.Collection"));
     assert!(launch.contains("/network:broadband-low\n"));
     assert!(launch.contains("/log-level:INFO\n-auto-reconnect\n"));
-    let manifest = launch.lines().find(|line| line.ends_with("/apps")).unwrap();
-    assert!(!PathBuf::from(manifest).exists());
+    let queue = launch
+        .lines()
+        .find_map(|line| line.strip_prefix("queue:"))
+        .unwrap();
+    assert!(!PathBuf::from(queue).exists());
     assert!(launch.ends_with("600\n||second\nC:\\Second, Document.txt\n||第三项\n\n"));
     let files: Vec<_> = fs::read_dir(logs).unwrap().collect();
     assert_eq!(files.len(), 1);
@@ -221,7 +271,7 @@ fn multiple_apps_use_one_backend_with_an_ordered_launch_queue() {
     );
     assert!(fs::read_to_string(log)
         .unwrap()
-        .contains("shared RemoteApp session (3 apps)"));
+        .contains("shared RemoteApp session"));
 }
 
 #[test]
@@ -282,15 +332,167 @@ fn mismatched_profiles_fail_before_creating_a_connection() {
 }
 
 #[test]
-fn unmodified_backend_is_rejected_for_multiple_apps() {
+fn unmodified_backend_is_rejected_for_session_reuse() {
     let fixture = Fixture::new();
     let output = fixture
         .client_with_backend("#!/bin/sh\necho 'This is FreeRDP version 3.15.0'\n")
-        .args(["connect", "rds.test", "--app", "||one", "--app", "||two"])
+        .args(["app", "rds.test", "one"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("lacks the shared RemoteApp extension")
     );
+}
+
+#[test]
+fn separate_invocations_submit_single_and_batch_launches_to_running_session() {
+    let fixture = Fixture::new();
+    let connection = fixture.path.join("Work.rdp");
+    fs::write(
+        &connection,
+        "full address:s:RDS.test:3389\nusername:s:alice\ndomain:s:CORP\n",
+    )
+    .unwrap();
+
+    // A single application starts the session. Later commands can launch one or several.
+    let first = fixture
+        .client("3.15.0")
+        .env("HOLD_REMOTEAPP", "1")
+        .arg("app")
+        .arg("--profile")
+        .arg(&connection)
+        .args(["calc", "--cert", "strict"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let queue = fixture.active_queue();
+    let backend = fixture.path.join("xfreerdp");
+    let denied = fixture
+        .command(&backend)
+        .args([
+            "app",
+            "rds.test",
+            "denied",
+            "-u",
+            "CORP\\alice",
+            "--cert",
+            "tofu",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("different certificate policy"));
+
+    let single = fixture
+        .command(&backend)
+        .args([
+            "app",
+            "rds.test",
+            "notepad",
+            "--args",
+            "C:\\样例.txt",
+            "-u",
+            "CORP\\alice",
+        ])
+        .output()
+        .unwrap();
+    assert!(single.status.success(), "{:?}", single);
+    assert!(String::from_utf8_lossy(&single.stdout).contains("existing session"));
+
+    let batch = fixture
+        .command(&backend)
+        .arg("app")
+        .arg("--profile")
+        .arg(connection)
+        .args(["paint", "wordpad"])
+        .output()
+        .unwrap();
+    assert!(batch.status.success(), "{:?}", batch);
+    assert!(String::from_utf8_lossy(&batch.stdout).contains("Submitted 2"));
+
+    assert_eq!(
+        fs::read_to_string(queue.join("0")).unwrap(),
+        "||notepad\nC:\\样例.txt\n"
+    );
+    assert_eq!(
+        fs::read_to_string(queue.join("1")).unwrap(),
+        "||paint\n\n||wordpad\n\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.path.join("backend-starts")).unwrap(),
+        "run\n"
+    );
+
+    fs::write(fixture.path.join("release-backend"), "").unwrap();
+    let output = first.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("remoteapplicationprogram:s:||calc"));
+    assert!(!queue.exists());
+}
+
+#[test]
+fn concurrent_first_invocations_elect_one_backend() {
+    let fixture = Fixture::new();
+    fixture.client("2.11.7");
+    let backend = fixture.path.join("xfreerdp");
+    let mut calc = fixture.command(&backend);
+    let mut paint = fixture.command(&backend);
+    let mut calc = calc
+        .env("HOLD_REMOTEAPP", "1")
+        .args(["app", "rds.test", "calc"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut paint = paint
+        .env("HOLD_REMOTEAPP", "1")
+        .args(["app", "rds.test", "paint"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if calc.try_wait().unwrap().is_some() || paint.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    fs::write(fixture.path.join("release-backend"), "").unwrap();
+    assert!(calc.wait().unwrap().success());
+    assert!(paint.wait().unwrap().success());
+    assert_eq!(
+        fs::read_to_string(fixture.path.join("backend-starts")).unwrap(),
+        "run\n"
+    );
+}
+
+#[test]
+fn backend_retains_the_session_lease_after_its_launcher_exits() {
+    let fixture = Fixture::new();
+    let mut first = fixture
+        .client("2.11.7")
+        .env("HOLD_REMOTEAPP", "1")
+        .args(["app", "rds.test", "calc"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    fixture.active_queue();
+    first.kill().unwrap();
+    first.wait().unwrap();
+
+    let result = fixture
+        .command(&fixture.path.join("no-second-backend"))
+        .args(["app", "rds.test", "paint"])
+        .output();
+    fs::write(fixture.path.join("release-backend"), "").unwrap();
+    let released = fixture.path.join("backend-released");
+    for _ in 0..200 {
+        if released.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(released.exists());
+    let result = result.unwrap();
+    assert!(result.status.success(), "{:?}", result);
+    assert!(String::from_utf8_lossy(&result.stdout).contains("existing session"));
 }

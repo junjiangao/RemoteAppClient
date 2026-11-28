@@ -1,5 +1,5 @@
-use std::net::IpAddr;
 use std::str::FromStr;
+use std::{env, net::IpAddr};
 
 #[derive(Debug)]
 pub struct Endpoint {
@@ -22,12 +22,12 @@ impl Endpoint {
         }
     }
 
-    fn same_server(&self, other: &Self, default_port: u16) -> bool {
-        self.port.unwrap_or(default_port) == other.port.unwrap_or(default_port)
-            && match (self.host.parse::<IpAddr>(), other.host.parse::<IpAddr>()) {
-                (Ok(left), Ok(right)) => left == right,
-                _ => self.host.eq_ignore_ascii_case(&other.host),
-            }
+    fn identity(&self, default_port: u16) -> (String, u16) {
+        let host = match self.host.parse::<IpAddr>() {
+            Ok(ip) => ip.to_string(),
+            Err(_) => self.host.to_ascii_lowercase(),
+        };
+        (host, self.port.unwrap_or(default_port))
     }
 }
 
@@ -156,20 +156,46 @@ impl Session {
     }
 
     pub fn same_connection(&self, other: &Self) -> bool {
-        let same_gateway = match (&self.gateway, &other.gateway) {
-            (Some(left), Some(right)) => {
-                left.endpoint.same_server(&right.endpoint, 443)
-                    && left.usage == right.usage
-                    && left.reuse_credentials == right.reuse_credentials
+        self.connection_identity() == other.connection_identity()
+    }
+
+    pub fn sharing_identity(&self) -> Vec<u8> {
+        format!(
+            "{:?}\n{}",
+            env::var_os("DISPLAY"),
+            self.connection_identity()
+        )
+        .into_bytes()
+    }
+
+    fn connection_identity(&self) -> String {
+        let gateway = self.gateway.as_ref().map(|gateway| {
+            (
+                gateway.endpoint.identity(443),
+                gateway.usage,
+                gateway.reuse_credentials,
+            )
+        });
+        let user = self.user.as_deref();
+        let domain = self.domain.as_deref();
+        let (user, domain) = match user.and_then(|user| user.split_once('\\')) {
+            Some((qualified_domain, name))
+                if domain.is_none() || domain == Some(qualified_domain) =>
+            {
+                (Some(name), Some(qualified_domain))
             }
-            (None, None) => true,
-            _ => false,
+            _ => (user, domain),
         };
-        self.endpoint.same_server(&other.endpoint, 3389)
-            && self.user == other.user
-            && self.domain == other.domain
-            && self.load_balance_info == other.load_balance_info
-            && same_gateway
+        format!(
+            "{:?}",
+            (
+                self.endpoint.identity(3389),
+                user,
+                domain,
+                gateway,
+                &self.load_balance_info
+            )
+        )
     }
 }
 
