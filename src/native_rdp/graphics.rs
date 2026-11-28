@@ -11,6 +11,46 @@ pub struct Rect {
     pub bottom: usize,
 }
 
+impl Rect {
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let result = Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        };
+        (result.left < result.right && result.top < result.bottom).then_some(result)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Viewport {
+    pub x: i32,
+    pub y: i32,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Viewport {
+    pub fn desktop(bounds: Rect) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: bounds.right as u16,
+            height: bounds.bottom as u16,
+        }
+    }
+
+    pub fn framebuffer_rect(self) -> Rect {
+        Rect {
+            left: self.x.max(0) as usize,
+            top: self.y.max(0) as usize,
+            right: (i64::from(self.x) + i64::from(self.width)).max(0) as usize,
+            bottom: (i64::from(self.y) + i64::from(self.height)).max(0) as usize,
+        }
+    }
+}
+
 pub struct Graphics {
     pub bounds: Rect,
     pub pixels: Vec<u32>,
@@ -53,6 +93,10 @@ impl Graphics {
 
     pub fn take_damage(&mut self) -> Option<Rect> {
         self.damage.take()
+    }
+
+    pub fn use_window_orders(&mut self) {
+        self.reported_orders = true;
     }
 
     pub fn slow_path(&mut self, packet: &[u8]) -> io::Result<()> {

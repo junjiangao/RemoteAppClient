@@ -28,7 +28,7 @@ pub fn activate(
     local_ip: IpAddr,
     rail: &mut rail::Client,
     settings: &ClientSettings,
-    desktop: bool,
+    render: bool,
 ) -> io::Result<(Display, Option<Graphics>)> {
     let requires_rail = joined.rail_channel.is_some();
     joined.send_global(
@@ -50,8 +50,12 @@ pub fn activate(
     let caps = &demand[8 + source_size..8 + source_size + set_size];
     let caps = capabilities(caps, requires_rail)?;
     let (bpp, width, height) = caps.bitmap;
-    let mut graphics = if desktop {
-        Some(Graphics::new(width, height, bpp)?)
+    let mut graphics = if render {
+        let mut graphics = Graphics::new(width, height, bpp)?;
+        if requires_rail {
+            graphics.use_window_orders();
+        }
+        Some(graphics)
     } else {
         None
     };
@@ -60,7 +64,7 @@ pub fn activate(
         caps.bitmap,
         requires_rail,
         settings.keyboard_layout,
-        desktop,
+        render,
     );
     joined.send_global(
         stream,
@@ -81,6 +85,9 @@ pub fn activate(
             Incoming::Channel(channel, packet) => (channel, packet),
             Incoming::FastPath(update) if requires_rail => {
                 rail.fast_path(&update)?;
+                if let Some(graphics) = &mut graphics {
+                    graphics.fast_path(&update)?;
+                }
                 continue;
             }
             Incoming::FastPath(update) => {
@@ -112,7 +119,10 @@ pub fn activate(
         }
         let body = &data[12..];
         match data[8] {
-            2 if desktop => {
+            2 if render || requires_rail => {
+                if requires_rail {
+                    rail.window_updates(&packet)?;
+                }
                 if let Some(graphics) = &mut graphics {
                     graphics.slow_path(body)?;
                 }
@@ -121,7 +131,7 @@ pub fn activate(
             20 if body.starts_with(&[4, 0]) && body.len() == 8 => cooperated = true,
             20 if body.starts_with(&[2, 0]) && body.len() == 8 => granted = true,
             40 if body.len() >= 8 && synchronized && cooperated && granted => {
-                if desktop && caps.refresh_rect {
+                if render && caps.refresh_rect {
                     let mut refresh = vec![1, 0, 0, 0];
                     for value in [0, 0, width - 1, height - 1] {
                         refresh.extend_from_slice(&value.to_le_bytes());

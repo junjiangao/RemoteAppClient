@@ -1,4 +1,5 @@
 mod active;
+mod app_windows;
 mod auth;
 mod bitmap;
 mod fast_path;
@@ -16,6 +17,7 @@ use crate::session::{Application, Endpoint};
 use crate::shared::{self, NativeRequest, Owner};
 pub use auth::{Account, Password};
 pub use settings::ClientSettings;
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
@@ -59,6 +61,7 @@ pub struct Setup<'a> {
     pub timing: &'a Timing,
     pub client: &'a ClientSettings,
     pub window_info: bool,
+    pub render_windows: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -98,6 +101,11 @@ pub fn probe(
     for app in launches {
         shared::validate(app)?;
     }
+    let display = if setup.render_windows {
+        Some(x11::Connection::open().map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
     let timing = setup.timing;
     let mode = if launches.is_empty() && owner.is_none() {
         Mode::Probe(depth)
@@ -152,6 +160,7 @@ pub fn probe(
                     channel,
                     owner,
                     timing.response,
+                    display.as_ref(),
                 )
                 .map_err(|error| {
                     format!(
@@ -193,18 +202,46 @@ pub fn view(
     };
     let title = format!("RemoteAppClient - {}", endpoint.address());
     let mut window = display
-        .window(graphics.bounds, &title)
+        .window(
+            graphics.bounds,
+            graphics::Viewport::desktop(graphics.bounds),
+            &title,
+            true,
+        )
         .map_err(|error| error.to_string())?;
     println!("{}", report);
 
     let mut input = input::Queue::new(input_flags);
+    let mut focused = false;
     loop {
-        if !window.process_events(&graphics.pixels, &mut input) {
-            input.release_all();
-            stream.set_deadline(Deadline::after(Duration::from_secs(1)));
-            let _ = input.send(&mut stream, &joined, share_id);
-            let _ = mcs::disconnect(&mut stream);
-            return Ok(0);
+        let mut repaint = false;
+        for _ in 0..display.pending().min(128) {
+            if let Some((id, event)) = display.next_event() {
+                use x11::WindowEvent;
+                if id != window.id() {
+                    continue;
+                }
+                match event {
+                    WindowEvent::Close | WindowEvent::Destroyed => {
+                        if matches!(event, WindowEvent::Destroyed) {
+                            window.destroyed();
+                        }
+                        input.release_all();
+                        stream.set_deadline(Deadline::after(Duration::from_secs(1)));
+                        let _ = input.send(&mut stream, &joined, share_id);
+                        let _ = mcs::disconnect(&mut stream);
+                        return Ok(0);
+                    }
+                    WindowEvent::Expose => repaint = true,
+                    WindowEvent::Focus(value) if focused != value => {
+                        focused = value;
+                        window.input(event, &mut input);
+                    }
+                    WindowEvent::Focus(_) => {}
+                    WindowEvent::Key { .. } if !focused => {}
+                    _ => window.input(event, &mut input),
+                }
+            }
         }
         if !input.is_empty() {
             stream.set_deadline(Deadline::after(setup.timing.response));
@@ -212,11 +249,21 @@ pub fn view(
                 .send(&mut stream, &joined, share_id)
                 .map_err(|error| format!("sending desktop input: {}", error))?;
         }
-        if let Some(region) = graphics.take_damage() {
+        let damage = graphics.take_damage();
+        if let Some(region) = if repaint {
+            Some(graphics.bounds)
+        } else {
+            damage
+        } {
             window.present(&graphics.pixels, region);
         }
         let activity = stream
-            .wait_for_activity(Some(window.fd()), window.has_events())
+            .wait_for_activity(
+                None,
+                Some((display.fd(), display.pending() != 0)),
+                false,
+                None,
+            )
             .map_err(|error| format!("waiting for desktop events: {}", error))?;
         if activity.socket {
             stream.set_deadline(Deadline::after(setup.timing.response));
@@ -371,14 +418,28 @@ fn establish(
         local_ip,
         &mut rail,
         setup.client,
-        matches!(mode, Mode::Desktop),
+        matches!(mode, Mode::Desktop) || setup.render_windows,
     )
     .map_err(|err| setup_error("RDP activation", err))?;
     let report = format!(
         "{} RDP share {:#x} activated. Server display {}x{}, {} bpp.",
         result, display.share_id, display.width, display.height, display.bpp
     );
-    if let Some(graphics) = graphics {
+    if let Some(channel) = joined.rail_channel {
+        let size = (display.width, display.height);
+        if let Some(graphics) = graphics {
+            rail.enable_rendering(display, graphics);
+        }
+        rail.handshake(&mut stream, &joined, channel, size)
+            .map_err(|err| setup_error("RAIL handshake", err))?;
+        Ok(Established::Rail {
+            report,
+            stream,
+            joined,
+            rail,
+            channel,
+        })
+    } else if let Some(graphics) = graphics {
         Ok(Established::Desktop {
             report,
             stream,
@@ -386,21 +447,6 @@ fn establish(
             share_id: display.share_id,
             input_flags: display.input_flags,
             graphics: Box::new(graphics),
-        })
-    } else if let Some(channel) = joined.rail_channel {
-        rail.handshake(
-            &mut stream,
-            &joined,
-            channel,
-            (display.width, display.height),
-        )
-        .map_err(|err| setup_error("RAIL handshake", err))?;
-        Ok(Established::Rail {
-            report,
-            stream,
-            joined,
-            rail,
-            channel,
         })
     } else {
         Ok(Established::Report(report))
@@ -422,6 +468,7 @@ fn hold_rail(
     channel: u16,
     owner: &mut Owner,
     timeout: Duration,
+    display: Option<&x11::Connection>,
 ) -> Result<(), String> {
     let mut watch = match owner.watch_queue() {
         Ok(watch) => Some(watch),
@@ -433,50 +480,103 @@ fn hold_rail(
             None
         }
     };
+    let mut gui = if let Some(display) = display {
+        let (_, rendering) = rail.render_state().ok_or("missing RemoteApp framebuffer")?;
+        Some(app_windows::AppWindows::new(display, rendering))
+    } else {
+        None
+    };
     let mut queue_ready = true;
+    let mut batch = None::<VecDeque<NativeRequest>>;
+    let mut pending = None::<(Application, Deadline)>;
     loop {
-        let requests = if queue_ready {
-            owner.read_current_batch()?
-        } else {
-            None
-        };
-        if let Some(requests) = requests {
-            for request in requests {
-                // Advance first so any request that might reach the peer is never replayed.
-                owner.advance_app();
-                match request {
-                    NativeRequest::Launch(app) => {
-                        execute(stream, rail, joined, channel, &app, timeout)?;
-                    }
-                    NativeRequest::CloseWindow(id) => {
-                        stream.set_deadline(Deadline::after(timeout));
-                        match rail.close_window(stream, joined, channel, id) {
-                            Ok(true) => println!("RAIL window {:#x} close requested", id),
-                            Ok(false) => eprintln!("RAIL window {:#x} close not sent (unknown window or already requested)", id),
-                            Err(error) => return Err(format!("RAIL window {:#x} close outcome unknown: {}", id, error)),
+        let deadline = pending.as_ref().map(|(_, deadline)| *deadline);
+        if let Some(deadline) = deadline {
+            deadline
+                .remaining()
+                .map_err(|error| rail_wait_error(&pending, error))?;
+        }
+        if let Some(gui) = &mut gui {
+            gui.service(
+                stream,
+                joined,
+                rail,
+                channel,
+                deadline.unwrap_or_else(|| Deadline::after(timeout)),
+            )
+            .map_err(|error| rail_wait_error(&pending, context("RemoteApp windows", error)))?;
+        }
+        if pending.is_none() {
+            if batch.is_none() && queue_ready {
+                batch = owner.read_current_batch()?.map(VecDeque::from);
+                queue_ready = false;
+            }
+            if let Some(requests) = &mut batch {
+                if let Some(request) = requests.pop_front() {
+                    // Advance before sending a request that must never be repeated after a failure.
+                    owner.advance_app();
+                    let deadline = Deadline::after(timeout);
+                    stream.set_deadline(deadline);
+                    match request {
+                        NativeRequest::Launch(app) => {
+                            rail.send_execute(stream, joined, channel, &app)
+                                .map_err(|error| {
+                                    format!("RAIL {} outcome unknown: {}", app.program, error)
+                                })?;
+                            pending = Some((app, deadline));
+                        }
+                        NativeRequest::CloseWindow(id) => {
+                            match rail.close_window(stream, joined, channel, id) {
+                                Ok(true) => println!("RAIL window {:#x} close requested", id),
+                                Ok(false) => eprintln!("RAIL window {:#x} close not sent (unknown window or already requested)", id),
+                                Err(error) => return Err(format!("RAIL window {:#x} close outcome unknown: {}", id, error)),
+                            }
+                            continue;
                         }
                     }
+                } else {
+                    owner.advance_batch()?;
+                    batch = None;
+                    queue_ready = true;
+                    continue;
                 }
             }
-            owner.advance_batch()?;
-            continue;
         }
+        let deadline = pending.as_ref().map(|(_, deadline)| *deadline);
         let activity = stream
-            .wait_for_activity(watch.as_ref().map(AsRawFd::as_raw_fd), false)
-            .map_err(|err| format!("wait for RDP traffic or launch requests: {}", err))?;
-        queue_ready = activity.queue;
-        if queue_ready {
+            .wait_for_activity(
+                watch.as_ref().map(AsRawFd::as_raw_fd),
+                display.map(|display| (display.fd(), display.pending() != 0)),
+                watch.is_none(),
+                deadline,
+            )
+            .map_err(|error| rail_wait_error(&pending, error))?;
+        if activity.queue {
+            queue_ready = true;
             if let Some(queue) = &mut watch {
                 queue
                     .drain()
-                    .map_err(|err| format!("read queue notification: {}", err))?;
+                    .map_err(|error| rail_wait_error(&pending, error))?;
             }
         }
         if activity.socket {
-            stream.set_deadline(Deadline::after(timeout));
-            rail.idle(stream, joined, channel)
-                .map_err(|err| format!("RAIL session ended: {}", err))?;
+            stream.set_deadline(deadline.unwrap_or_else(|| Deadline::after(timeout)));
+            let result = rail
+                .session_update(stream, joined, channel, pending.is_some())
+                .map_err(|error| rail_wait_error(&pending, error))?;
+            if let Some((result, raw)) = result {
+                if let Some((app, _)) = pending.take() {
+                    println!("{}", launch_result(&app, result, raw));
+                }
+            }
         }
+    }
+}
+
+fn rail_wait_error(pending: &Option<(Application, Deadline)>, error: io::Error) -> String {
+    match pending {
+        Some((app, _)) => format!("RAIL {} outcome unknown: {}", app.program, error),
+        None => format!("RAIL session ended: {}", error),
     }
 }
 

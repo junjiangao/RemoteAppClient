@@ -171,10 +171,19 @@ impl Stream {
     pub fn wait_for_activity(
         &self,
         queue: Option<RawFd>,
-        queue_buffered: bool,
+        display: Option<(RawFd, bool)>,
+        queue_fallback: bool,
+        deadline: Option<Deadline>,
     ) -> io::Result<Activity> {
         let tls_buffered = unsafe { SSL_pending(self.ssl.as_ptr()) } > 0;
-        wait_activity(self.socket.as_raw_fd(), queue, tls_buffered, queue_buffered)
+        wait_activity(
+            self.socket.as_raw_fd(),
+            queue,
+            display,
+            tls_buffered,
+            queue_fallback,
+            deadline,
+        )
     }
 
     pub fn connect(socket: Socket, host: &str, ca_file: Option<&Path>) -> io::Result<Self> {

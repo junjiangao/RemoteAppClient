@@ -69,6 +69,7 @@ Native options:
   --workdir DIR, --app-workdir DIR  Windows working directory for the preceding app
   --keep-alive                Enable TCP keepalive (hold the session for later launches in probe mode)
   --window-info               Trace RemoteApp window geometry from the session holder
+  --render                    Render native RemoteApp windows in a shared X11 session
   --connect-timeout SECONDS   Deadline for each setup attempt (default 10)
   --response-timeout SECONDS  Deadline for a desktop update or RAIL launch result (default 10)
   --retries COUNT             Additional transient setup retries (default 2)
@@ -211,6 +212,7 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             || native.core_options
             || native.performance_options
             || native.window_info
+            || native.render_windows
         {
             return Err(
                 "--close-window requires an existing native session and cannot start one"
@@ -237,6 +239,7 @@ struct NativeOptions {
     domain: Option<String>,
     password_stdin: bool,
     window_info: bool,
+    render_windows: bool,
 }
 
 impl NativeOptions {
@@ -246,6 +249,7 @@ impl NativeOptions {
             timing: &self.timing,
             client: &self.client,
             window_info: self.window_info,
+            render_windows: self.render_windows,
         }
     }
 
@@ -257,6 +261,10 @@ impl NativeOptions {
         match option.to_str() {
             Some("--keep-alive") => self.keep_alive = true,
             Some("--window-info") => self.window_info = true,
+            Some("--render") => {
+                self.render_windows = true;
+                self.keep_alive = true;
+            }
             Some("--password-stdin") => self.password_stdin = true,
             Some(option @ ("--user" | "-u" | "--domain" | "-d")) => {
                 let value = args
@@ -377,6 +385,9 @@ fn run_native(
     if options.keep_alive && depth != ProbeDepth::Active {
         return Err("--keep-alive requires --active".to_owned());
     }
+    if options.render_windows && options.client.bpp == 8 {
+        return Err("native RemoteApp rendering requires --bpp 15, 16, 24, or 32".to_owned());
+    }
     if options.core_options && !matches!(depth, ProbeDepth::Mcs | ProbeDepth::Active) {
         return Err(
             "--size, --bpp, --kbd, --network, and --client-hostname require --mcs or --active"
@@ -400,6 +411,7 @@ fn run_native(
             launches,
             &options.client,
             options.core_options || options.performance_options,
+            options.render_windows,
         )? {
             shared::SessionAccess::Submitted => {
                 if options.window_info {
@@ -417,7 +429,11 @@ fn run_native(
             }
             shared::SessionAccess::Leader(owner) => owner,
         };
-        let result = options.password(account).and_then(|password| {
+        let result = (|| {
+            if options.render_windows {
+                require_display()?;
+            }
+            let password = options.password(account)?;
             native_rdp::probe(
                 endpoint,
                 depth,
@@ -426,7 +442,7 @@ fn run_native(
                 Some(&mut owner),
                 account.zip(password),
             )
-        });
+        })();
         owner.finished();
         result
     } else {
@@ -489,6 +505,9 @@ fn view_desktop(endpoint: &Endpoint, args: &[OsString]) -> Result<i32, String> {
     options.validate()?;
     if options.window_info {
         return Err("--window-info requires an active RemoteApp session".to_owned());
+    }
+    if options.render_windows {
+        return Err("--render requires an active RemoteApp session".to_owned());
     }
     if options.client.bpp == 8 {
         return Err("native desktop rendering requires --bpp 15, 16, 24, or 32".to_owned());

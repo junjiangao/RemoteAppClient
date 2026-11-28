@@ -1,6 +1,9 @@
 mod keyboard;
 
-use super::{graphics::Rect, input, invalid};
+use super::{
+    graphics::{Rect, Viewport},
+    input, invalid,
+};
 use std::ffi::CString;
 use std::io;
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
@@ -8,7 +11,7 @@ use std::os::unix::io::RawFd;
 use std::ptr;
 
 type Display = *mut c_void;
-type Xid = c_ulong;
+pub type Xid = c_ulong;
 type Gc = *mut c_void;
 const XKB_CORE_KEYBOARD: c_uint = 0x0100;
 
@@ -113,8 +116,19 @@ struct FocusChange {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct AnyEvent {
+    kind: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Display,
+    window: Xid,
+}
+
+#[repr(C)]
 union Event {
     kind: c_int,
+    any: AnyEvent,
     client_message: ClientMessage,
     pointer: PointerPosition,
     key_or_button: KeyOrButton,
@@ -179,9 +193,13 @@ xlib! {
     window = XCreateSimpleWindow: fn(Display, Xid, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong) -> Xid;
     select = XSelectInput: fn(Display, Xid, c_long) -> c_int;
     name = XStoreName: fn(Display, Xid, *const c_char) -> c_int;
+    property = XChangeProperty: fn(Display, Xid, Xid, Xid, c_int, c_int, *const u8, c_int) -> c_int;
     atom = XInternAtom: fn(Display, *const c_char, c_int) -> Xid;
     protocols = XSetWMProtocols: fn(Display, Xid, *mut Xid, c_int) -> c_int;
     map = XMapWindow: fn(Display, Xid) -> c_int;
+    destroy = XDestroyWindow: fn(Display, Xid) -> c_int;
+    move_resize = XMoveResizeWindow: fn(Display, Xid, c_int, c_int, c_uint, c_uint) -> c_int;
+    clear = XClearWindow: fn(Display, Xid) -> c_int;
     gc = XDefaultGC: fn(Display, c_int) -> Gc;
     image = XCreateImage: fn(Display, *mut c_void, c_uint, c_int, c_int, *mut c_char, c_uint, c_uint, c_int, c_int) -> *mut Image;
     free_image = XDestroyImage: fn(*mut Image) -> c_int;
@@ -279,10 +297,36 @@ impl Keyboard {
     }
 }
 
+pub enum WindowEvent {
+    Expose,
+    Close,
+    Destroyed,
+    Focus(bool),
+    Key {
+        code: c_uint,
+        pressed: bool,
+    },
+    Button {
+        code: u8,
+        pressed: bool,
+        x: i32,
+        y: i32,
+    },
+    Motion {
+        x: i32,
+        y: i32,
+    },
+}
+
 pub struct Connection {
     lib: Xlib,
     display: Display,
     keyboard: Option<Keyboard>,
+    protocols: Xid,
+    delete: Xid,
+    utf8_string: Xid,
+    net_wm_name: Xid,
+    motif_hints: Xid,
 }
 
 impl Connection {
@@ -299,20 +343,84 @@ impl Connection {
         if keyboard.is_none() {
             eprintln!("X11 keyboard input is unavailable because XKB physical key names could not be read.");
         }
+        let atom = |name: &[u8]| unsafe { (lib.atom)(display, name.as_ptr().cast(), 0) };
         Ok(Self {
+            protocols: atom(b"WM_PROTOCOLS\0"),
+            delete: atom(b"WM_DELETE_WINDOW\0"),
+            utf8_string: atom(b"UTF8_STRING\0"),
+            net_wm_name: atom(b"_NET_WM_NAME\0"),
+            motif_hints: atom(b"_MOTIF_WM_HINTS\0"),
             lib,
             display,
             keyboard,
         })
     }
 
-    pub fn window(&self, bounds: Rect, title: &str) -> io::Result<Window<'_>> {
+    pub fn fd(&self) -> RawFd {
+        unsafe { (self.lib.connection)(self.display) }
+    }
+
+    pub fn pending(&self) -> usize {
+        unsafe { (self.lib.pending)(self.display) as usize }
+    }
+
+    // Call only after pending() reported an event.
+    pub fn next_event(&self) -> Option<(Xid, WindowEvent)> {
+        const NOTIFY_INFERIOR: c_int = 2;
+        let mut event = Event { pad: [0; 24] };
+        unsafe {
+            (self.lib.next)(self.display, &mut event);
+            let decoded = match event.kind {
+                2 | 3 => WindowEvent::Key {
+                    code: event.key_or_button.code,
+                    pressed: event.kind == 2,
+                },
+                4 | 5 => {
+                    let button = event.key_or_button;
+                    WindowEvent::Button {
+                        code: u8::try_from(button.code).ok()?,
+                        pressed: event.kind == 4,
+                        x: button.position.x,
+                        y: button.position.y,
+                    }
+                }
+                6 => WindowEvent::Motion {
+                    x: event.pointer.x,
+                    y: event.pointer.y,
+                },
+                9 | 10 if event.focus.detail != NOTIFY_INFERIOR => {
+                    WindowEvent::Focus(event.kind == 9)
+                }
+                12 => WindowEvent::Expose,
+                17 => WindowEvent::Destroyed,
+                33 => {
+                    let message = event.client_message;
+                    if message.message_type != self.protocols
+                        || message.format != 32
+                        || message.data[0] as Xid != self.delete
+                    {
+                        return None;
+                    }
+                    WindowEvent::Close
+                }
+                _ => return None,
+            };
+            Some((event.any.window, decoded))
+        }
+    }
+
+    pub fn window(
+        &self,
+        bounds: Rect,
+        viewport: Viewport,
+        title: &str,
+        decorated: bool,
+    ) -> io::Result<Window<'_>> {
         const ZPIXMAP: c_int = 2;
         const EXPOSE_MASK: c_long = 1 << 15;
         const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
         const FOCUS_CHANGE_MASK: c_long = 1 << 21;
         const INPUT_MASK: c_long = 1 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 6;
-        let title = CString::new(title).map_err(|_| invalid("invalid window title"))?;
         let width = bounds.right as c_uint;
         let height = bounds.bottom as c_uint;
         let x = &self.lib;
@@ -344,41 +452,54 @@ impl Connection {
             {
                 (x.free_image)(image);
                 return Err(invalid(
-                    "native preview requires a 32-bit X11 image with RGB masks",
+                    "native rendering requires a 32-bit X11 image with RGB masks",
                 ));
             }
             let id = (x.window)(
                 display,
                 (x.root)(display, screen),
-                0,
-                0,
-                width,
-                height,
+                x11_position(viewport.x),
+                x11_position(viewport.y),
+                u32::from(viewport.width),
+                u32::from(viewport.height),
                 0,
                 0,
                 0,
             );
-            let protocols = (x.atom)(display, b"WM_PROTOCOLS\0".as_ptr().cast(), 0);
-            let mut delete = (x.atom)(display, b"WM_DELETE_WINDOW\0".as_ptr().cast(), 0);
+            let mut delete = self.delete;
             (x.protocols)(display, id, &mut delete, 1);
             (x.select)(
                 display,
                 id,
                 EXPOSE_MASK | STRUCTURE_NOTIFY_MASK | FOCUS_CHANGE_MASK | INPUT_MASK,
             );
-            (x.name)(display, id, title.as_ptr());
-            (x.map)(display, id);
-            (x.flush)(display);
-            Ok(Window {
+            if !decorated {
+                // MWM_HINTS_DECORATIONS is present and its value is zero.
+                let hints = [2 as c_ulong, 0, 0, 0, 0];
+                (x.property)(
+                    display,
+                    id,
+                    self.motif_hints,
+                    self.motif_hints,
+                    32,
+                    0,
+                    hints.as_ptr().cast(),
+                    hints.len() as c_int,
+                );
+            }
+            let window = Window {
                 connection: self,
                 id,
                 gc: (x.gc)(display, screen),
                 image,
-                protocols,
-                delete,
                 bounds,
-                focused: false,
-            })
+                viewport,
+                live: true,
+            };
+            window.set_title(title)?;
+            (x.map)(display, id);
+            (x.flush)(display);
+            Ok(window)
         }
     }
 }
@@ -394,19 +515,70 @@ pub struct Window<'a> {
     id: Xid,
     gc: Gc,
     image: *mut Image,
-    protocols: Xid,
-    delete: Xid,
     bounds: Rect,
-    focused: bool,
+    viewport: Viewport,
+    live: bool,
 }
 
 impl Window<'_> {
-    pub fn fd(&self) -> RawFd {
-        unsafe { (self.connection.lib.connection)(self.connection.display) }
+    pub fn id(&self) -> Xid {
+        self.id
+    }
+
+    pub fn viewport(&self) -> Viewport {
+        self.viewport
+    }
+
+    pub fn configure(&mut self, viewport: Viewport) {
+        let x = &self.connection.lib;
+        let display = self.connection.display;
+        unsafe {
+            (x.move_resize)(
+                display,
+                self.id,
+                x11_position(viewport.x),
+                x11_position(viewport.y),
+                u32::from(viewport.width),
+                u32::from(viewport.height),
+            );
+        }
+        self.viewport = viewport;
+    }
+
+    pub fn set_title(&self, title: &str) -> io::Result<()> {
+        let title = CString::new(title).map_err(|_| invalid("invalid window title"))?;
+        let display = self.connection.display;
+        let x = &self.connection.lib;
+        unsafe {
+            (x.name)(display, self.id, title.as_ptr());
+            (x.property)(
+                display,
+                self.id,
+                self.connection.net_wm_name,
+                self.connection.utf8_string,
+                8,
+                0,
+                title.as_ptr().cast(),
+                title.as_bytes().len() as c_int,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn clear(&self) {
+        unsafe { (self.connection.lib.clear)(self.connection.display, self.id) };
     }
 
     pub fn present(&mut self, pixels: &[u32], region: Rect) {
         assert_eq!(pixels.len(), self.bounds.right * self.bounds.bottom);
+        let region = match self
+            .bounds
+            .intersect(region)
+            .and_then(|region| self.viewport.framebuffer_rect().intersect(region))
+        {
+            Some(region) => region,
+            None => return,
+        };
         let x = &self.connection.lib;
         let display = self.connection.display;
         let left = region.left as c_int;
@@ -421,8 +593,8 @@ impl Window<'_> {
                 self.image,
                 left,
                 top,
-                left,
-                top,
+                left - self.viewport.x,
+                top - self.viewport.y,
                 (region.right - region.left) as c_uint,
                 (region.bottom - region.top) as c_uint,
             );
@@ -431,109 +603,80 @@ impl Window<'_> {
         }
     }
 
-    pub fn has_events(&self) -> bool {
-        unsafe { (self.connection.lib.pending)(self.connection.display) > 0 }
+    pub fn destroyed(&mut self) {
+        self.live = false;
     }
 
-    pub fn process_events(&mut self, pixels: &[u32], input: &mut input::Queue) -> bool {
-        const KEY_PRESS: c_int = 2;
-        const KEY_RELEASE: c_int = 3;
-        const BUTTON_PRESS: c_int = 4;
-        const BUTTON_RELEASE: c_int = 5;
-        const MOTION: c_int = 6;
-        const FOCUS_IN: c_int = 9;
-        const FOCUS_OUT: c_int = 10;
-        const NOTIFY_INFERIOR: c_int = 2;
-        const EXPOSE: c_int = 12;
-        const DESTROY_NOTIFY: c_int = 17;
-        const CLIENT_MESSAGE: c_int = 33;
-        let x = &self.connection.lib;
-        let display = self.connection.display;
-        let mut repaint = false;
-        unsafe {
-            let count = (x.pending)(display).min(128);
-            for _ in 0..count {
-                let mut event = Event { pad: [0; 24] };
-                (x.next)(display, &mut event);
-                match event.kind {
-                    KEY_PRESS | KEY_RELEASE if self.focused => {
-                        let code = event.key_or_button.code as usize;
-                        if let Some(key) = self
-                            .connection
-                            .keyboard
-                            .as_ref()
-                            .and_then(|keyboard| keyboard.scancodes.get(code))
-                            .copied()
-                            .flatten()
-                        {
-                            input.key(key, event.kind == KEY_PRESS);
-                        }
-                    }
-                    BUTTON_PRESS | BUTTON_RELEASE => {
-                        let button = event.key_or_button;
-                        let pressed = event.kind == BUTTON_PRESS;
-                        if let (Ok(code), Some(position)) = (
-                            u8::try_from(button.code),
-                            self.remote_position(button.position, !pressed && input.dragging()),
-                        ) {
-                            input.button(code, pressed, position);
-                        }
-                    }
-                    MOTION => {
-                        if let Some(position) =
-                            self.remote_position(event.pointer, input.dragging())
-                        {
-                            input.pointer(position);
-                        }
-                    }
-                    FOCUS_IN if event.focus.detail != NOTIFY_INFERIOR && !self.focused => {
-                        self.focused = true;
-                        if let Some(keyboard) = &self.connection.keyboard {
-                            keyboard.focus(x, display, input);
-                        }
-                    }
-                    FOCUS_OUT if event.focus.detail != NOTIFY_INFERIOR => {
-                        self.focused = false;
-                        input.release_all();
-                    }
-                    EXPOSE => repaint = true,
-                    DESTROY_NOTIFY => return false,
-                    CLIENT_MESSAGE => {
-                        let message = event.client_message;
-                        if message.window == self.id
-                            && message.message_type == self.protocols
-                            && message.format == 32
-                            && message.data[0] as Xid == self.delete
-                        {
-                            return false;
-                        }
-                    }
-                    _ => {}
+    pub fn input(&self, event: WindowEvent, input: &mut input::Queue) {
+        match event {
+            WindowEvent::Key { code, pressed } => {
+                if let Some(key) = self
+                    .connection
+                    .keyboard
+                    .as_ref()
+                    .and_then(|keyboard| keyboard.scancodes.get(code as usize))
+                    .copied()
+                    .flatten()
+                {
+                    input.key(key, pressed);
                 }
             }
+            WindowEvent::Button {
+                code,
+                pressed,
+                x,
+                y,
+            } => {
+                if let Some(position) = self.remote_position(x, y, !pressed && input.dragging()) {
+                    input.button(code, pressed, position);
+                }
+            }
+            WindowEvent::Motion { x, y } => {
+                if let Some(position) = self.remote_position(x, y, input.dragging()) {
+                    input.pointer(position);
+                }
+            }
+            WindowEvent::Focus(true) => {
+                if let Some(keyboard) = &self.connection.keyboard {
+                    keyboard.focus(&self.connection.lib, self.connection.display, input);
+                }
+            }
+            WindowEvent::Focus(false) => input.release_all(),
+            _ => {}
         }
-        if repaint {
-            self.present(pixels, self.bounds);
-        }
-        true
     }
 
-    fn remote_position(&self, pointer: PointerPosition, clamp: bool) -> Option<(u16, u16)> {
-        let max_x = self.bounds.right as c_int - 1;
-        let max_y = self.bounds.bottom as c_int - 1;
-        if clamp || ((0..=max_x).contains(&pointer.x) && (0..=max_y).contains(&pointer.y)) {
-            Some((
-                pointer.x.clamp(0, max_x) as u16,
-                pointer.y.clamp(0, max_y) as u16,
-            ))
-        } else {
-            None
-        }
+    fn remote_position(&self, x: i32, y: i32, clamp: bool) -> Option<(u16, u16)> {
+        let convert = |local: i32, origin: i32, extent: u16, frame_size: usize| {
+            let local_max = i32::from(extent) - 1;
+            let remote = i64::from(local.clamp(0, local_max)) + i64::from(origin);
+            let frame_max = frame_size as i64 - 1;
+            if clamp || ((0..=local_max).contains(&local) && (0..=frame_max).contains(&remote)) {
+                Some(remote.clamp(0, frame_max) as u16)
+            } else {
+                None
+            }
+        };
+        Some((
+            convert(x, self.viewport.x, self.viewport.width, self.bounds.right)?,
+            convert(y, self.viewport.y, self.viewport.height, self.bounds.bottom)?,
+        ))
     }
 }
 
 impl Drop for Window<'_> {
     fn drop(&mut self) {
-        unsafe { (self.connection.lib.free_image)(self.image) };
+        let x = &self.connection.lib;
+        unsafe {
+            if self.live {
+                (x.destroy)(self.connection.display, self.id);
+                (x.flush)(self.connection.display);
+            }
+            (x.free_image)(self.image);
+        }
     }
+}
+
+fn x11_position(position: i32) -> i32 {
+    position.clamp(i32::from(i16::MIN), i32::from(i16::MAX))
 }

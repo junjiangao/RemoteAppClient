@@ -15,7 +15,7 @@ remoteapp-client connect rds.example.net --native --user 'CONTOSO\alice' \
 
 键盘通过 XKB 物理键位发送扫描码，字符由 Windows 会话的键盘布局解释。可用 `--kbd` 指定服务器布局。支持常见组合键、数字键盘和扩展导航键。鼠标支持点击、拖动和竖向滚轮，横向滚轮与侧键按服务端能力协商启用。窗口失焦时释放已按下的输入，重新聚焦时同步锁定键并恢复仍按着的修饰键。
 
-绘图 Orders、RDPEGFX、桌面动态调整大小和各 RemoteApp 窗口的独立渲染及输入仍在开发。用于自研桌面连接的服务端须提供基础位图输出，并直接返回 `STATUS_VALID_CLIENT`。
+绘图 Orders、RDPEGFX 和桌面动态调整大小仍在开发。用于自研桌面连接的服务端须提供基础位图输出，并直接返回 `STATUS_VALID_CLIENT`。
 
 ## 自研 RDP 连接测试
 
@@ -44,6 +44,7 @@ remoteapp-client probe rds.example.net --active --path 'C:\Program Files\Tools\V
 | `--args ARGS` / `--app-args ARGS` | 为前一个应用指定 Windows 命令行。 |
 | `--workdir DIR` / `--app-workdir DIR` | 为前一个应用指定 Windows 工作目录，最多 260 个 UTF-16 代码单元。 |
 | `--keep-alive` | 保持测试连接和应用启动队列，可先建立空会话。后续命令可用相同地址和 CA 配置，向已有连接提交单个或多个应用。服务端返回码由持有连接的进程输出。 |
+| `--render` | 用 X11 或 XWayland 显示独立的 RemoteApp 窗口。用于 `probe --active` 和 `open --native`，自动启用 `--keep-alive`。 |
 | `--keepalive-idle SECONDS` | TCP 开始探测前的空闲时间，默认 30 秒。 |
 | `--keepalive-interval SECONDS` | 连续未收到回应时的 TCP 探测间隔，默认 10 秒。 |
 | `--keepalive-probes COUNT` | 判定对端无响应前容许的连续失败探测次数，默认 3 次。 |
@@ -90,7 +91,22 @@ remoteapp-client probe rds.example.net --close-window 0x32 --user 'CONTOSO\alice
 
 默认配置下，完全无回应的空闲 TCP 连接通常约在 60 秒后被内核判定失联。正常回应探测的连接可以持续保持，客户端没有固定的会话到期时间。
 
-测试模式可验证服务端的启动回执，以及慢路径或快速路径 Orders Update 中的 RAIL 窗口创建和删除事件。关闭确认以服务端的删除事件为准。自研直连使用 OpenSSL 提供 TLS 和密码学原语，RDP、CredSSP 与 NTLMv2 协议由 Rust 实现。RDS 许可证申请、RD Gateway 和 RemoteApp 本地窗口映射仍在开发中。默认的 `connect`、`app` 和普通 `open` 使用兼容后端。
+测试模式可验证服务端的启动回执，以及慢路径或快速路径 Orders Update 中的 RAIL 窗口创建和删除事件。关闭确认以服务端的删除事件为准。自研直连使用 OpenSSL 提供 TLS 和密码学原语，RDP、CredSSP 与 NTLMv2 协议由 Rust 实现。RDS 许可证申请和 RD Gateway 仍在开发中。默认的 `connect`、`app` 和普通 `open` 使用兼容后端。
+
+### 自研 RemoteApp 独立窗口
+
+先在图形会话的终端启动一个应用，再从其他终端按需追加。追加也可重复指定 `--launch`，一次提交多个应用。
+
+```sh
+remoteapp-client probe rds.example.net --active --render --user 'CONTOSO\alice' --bpp 32 \
+  --launch calc
+remoteapp-client probe rds.example.net --active --keep-alive --user 'CONTOSO\alice' \
+  --launch notepad --args 'C:\Notes.txt'
+```
+
+也可用 `remoteapp-client open Viewer.rdp --native --render` 建立带窗口的会话。如果使用 `--ca-file`，后续命令也应指定同一文件。首次启动时决定是否启用窗口显示。已有无界面会话时，结束该会话后再使用 `--render` 启动。
+
+每个窗口独立接收键盘、鼠标和关闭请求。客户端按远端位置和可见区域从共享帧缓冲绘制窗口，应用之间共用一次 RDP 登录。关闭单个应用后，会话可继续接收新请求。持有会话的进程需要有效的 `DISPLAY` 和 `libX11.so.6`，服务端需要支持 RAIL 和 15、16、24 或 32 位色的基础位图输出。透明边缘和本地窗口管理器发起的移动、缩放仍在开发。
 
 ### 从 .rdp 文件启动自研 RemoteApp
 

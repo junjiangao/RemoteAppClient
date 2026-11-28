@@ -310,6 +310,7 @@ pub fn open_native(
     launches: &[Application],
     settings: &ClientSettings,
     explicit_settings: bool,
+    render_windows: bool,
 ) -> Result<SessionAccess, String> {
     let first = launches.first();
     let extra = launches.get(1..).unwrap_or_default();
@@ -321,7 +322,7 @@ pub fn open_native(
         true,
         first,
         extra,
-        Some((&record, explicit_settings)),
+        Some((&record, explicit_settings, render_windows)),
     )?;
     if let SessionAccess::Leader(owner) = &mut access {
         owner.native_queue = Some(NativeQueue::default());
@@ -382,7 +383,7 @@ fn open_requests(
     match_policy: bool,
     first: Option<&Application>,
     extra: &[Application],
-    native_settings: Option<(&str, bool)>,
+    native_settings: Option<(&str, bool, bool)>,
 ) -> Result<SessionAccess, String> {
     for app in first.into_iter().chain(extra) {
         validate(app)?;
@@ -397,8 +398,11 @@ fn open_requests(
         private_directory(&queue).map_err(local_error)?;
         fs::write(slot.join("identity"), &identity).map_err(local_error)?;
         fs::write(slot.join("certificate"), certificate_policy).map_err(local_error)?;
-        if let Some((settings, _)) = native_settings {
+        if let Some((settings, _, render_windows)) = native_settings {
             fs::write(queue.join("native-settings"), settings).map_err(local_error)?;
+            if render_windows {
+                fs::write(queue.join("render-windows"), []).map_err(local_error)?;
+            }
         }
         if !extra.is_empty() {
             enqueue(&queue, extra.iter()).map_err(local_error)?;
@@ -419,7 +423,12 @@ fn open_requests(
         {
             return Err("the active session uses a different certificate policy".to_owned());
         }
-        if let Some((settings, explicit)) = native_settings {
+        if let Some((settings, explicit, render_windows)) = native_settings {
+            if render_windows && !queue.join("render-windows").is_file() {
+                return Err(
+                    "the active native RemoteApp session was started without --render".to_owned(),
+                );
+            }
             let has_workdir = first
                 .into_iter()
                 .chain(extra)

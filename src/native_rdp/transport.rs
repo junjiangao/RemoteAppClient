@@ -91,8 +91,10 @@ pub struct Activity {
 pub fn wait_activity(
     socket: RawFd,
     queue: Option<RawFd>,
+    display: Option<(RawFd, bool)>,
     tls_buffered: bool,
-    queue_buffered: bool,
+    queue_fallback: bool,
+    deadline: Option<Deadline>,
 ) -> io::Result<Activity> {
     let mut descriptors = [
         PollFd {
@@ -105,20 +107,35 @@ pub fn wait_activity(
             events: READABLE,
             revents: 0,
         },
+        PollFd {
+            fd: display.map_or(-1, |(fd, _)| fd),
+            events: READABLE,
+            revents: 0,
+        },
     ];
-    let timeout = if tls_buffered || queue_buffered {
+    let idle_timeout = if tls_buffered || display.map_or(false, |(_, buffered)| buffered) {
         0
-    } else if queue.is_some() {
-        -1
-    } else {
+    } else if queue_fallback {
         100
+    } else {
+        -1
     };
     loop {
-        let ready = unsafe { poll(descriptors.as_mut_ptr(), 2, timeout) };
+        let timeout = if let Some(deadline) = deadline {
+            let millis = (deadline.remaining()?.as_millis() + 1).min(c_int::MAX as u128) as c_int;
+            if idle_timeout < 0 {
+                millis
+            } else {
+                idle_timeout.min(millis)
+            }
+        } else {
+            idle_timeout
+        };
+        let ready = unsafe { poll(descriptors.as_mut_ptr(), 3, timeout) };
         if ready >= 0 {
             return Ok(Activity {
                 socket: tls_buffered || descriptors[0].revents != 0,
-                queue: queue_buffered || queue.is_none() || descriptors[1].revents != 0,
+                queue: queue_fallback || descriptors[1].revents != 0,
             });
         }
         let error = io::Error::last_os_error();

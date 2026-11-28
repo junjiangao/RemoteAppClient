@@ -1,14 +1,15 @@
-use super::invalid;
 use super::windows::Windows;
 use super::{
     active,
     mcs::{Incoming, Joined},
 };
+use super::{graphics::Graphics, invalid};
 use crate::session::Application;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 
 const EXECUTE: u16 = 1;
+const ACTIVATE: u16 = 2;
 const SYSTEM_PARAMETERS: u16 = 3;
 const SYSTEM_COMMAND: u16 = 4;
 const HANDSHAKE: u16 = 5;
@@ -28,6 +29,12 @@ pub struct Client {
     pending: Vec<u8>,
     messages: VecDeque<(u16, Vec<u8>)>,
     windows: Windows,
+    rendering: Option<Box<Rendering>>,
+}
+
+pub struct Rendering {
+    pub display: active::Display,
+    pub graphics: Graphics,
 }
 
 impl Client {
@@ -36,6 +43,16 @@ impl Client {
             windows: Windows::new(trace_geometry),
             ..Self::default()
         }
+    }
+
+    pub fn enable_rendering(&mut self, display: active::Display, graphics: Graphics) {
+        self.rendering = Some(Box::new(Rendering { display, graphics }));
+    }
+
+    pub fn render_state(&mut self) -> Option<(&Windows, &mut Rendering)> {
+        self.rendering
+            .as_deref_mut()
+            .map(|rendering| (&self.windows, rendering))
     }
 
     pub fn push_chunk(&mut self, data: &[u8]) -> io::Result<()> {
@@ -117,6 +134,18 @@ impl Client {
         channel: u16,
         app: &Application,
     ) -> io::Result<(u16, u32)> {
+        self.send_execute(stream, joined, channel, app)?;
+        let (kind, body) = self.next(stream, joined, channel)?;
+        Self::execute_result(kind, &body)
+    }
+
+    pub fn send_execute(
+        &self,
+        stream: &mut impl Write,
+        joined: &Joined,
+        channel: u16,
+        app: &Application,
+    ) -> io::Result<()> {
         let program = unicode(&app.program);
         let workdir = unicode(app.workdir.as_deref().unwrap_or(""));
         let arguments = unicode(app.arguments.as_deref().unwrap_or(""));
@@ -140,9 +169,10 @@ impl Client {
         request.extend(program);
         request.extend(workdir);
         request.extend(arguments);
-        send(stream, joined, channel, EXECUTE, &request)?;
+        send(stream, joined, channel, EXECUTE, &request)
+    }
 
-        let (kind, body) = self.next(stream, joined, channel)?;
+    fn execute_result(kind: u16, body: &[u8]) -> io::Result<(u16, u32)> {
         if kind != EXECUTE_RESULT || body.len() < 12 {
             return Err(invalid("invalid RAIL Execute Result"));
         }
@@ -174,6 +204,19 @@ impl Client {
         Ok(true)
     }
 
+    pub fn activate_window(
+        &self,
+        stream: &mut impl Write,
+        joined: &Joined,
+        channel: u16,
+        id: u32,
+        enabled: bool,
+    ) -> io::Result<()> {
+        let mut request = id.to_le_bytes().to_vec();
+        request.push(u8::from(enabled));
+        send(stream, joined, channel, ACTIVATE, &request)
+    }
+
     fn next(
         &mut self,
         stream: &mut impl Read,
@@ -188,27 +231,37 @@ impl Client {
         }
     }
 
-    pub fn idle(
+    pub fn session_update(
         &mut self,
         stream: &mut impl Read,
         joined: &Joined,
         channel: u16,
-    ) -> io::Result<()> {
+        waiting_for_execute: bool,
+    ) -> io::Result<Option<(u16, u32)>> {
         self.receive(stream, joined, channel)?;
-        if !self.messages.is_empty() {
-            return Err(invalid(
-                "unexpected RAIL handshake or result during an idle session",
-            ));
+        match self.messages.pop_front() {
+            None => Ok(None),
+            Some((kind, body)) if waiting_for_execute && self.messages.is_empty() => {
+                Self::execute_result(kind, &body).map(Some)
+            }
+            _ => Err(invalid("unexpected RAIL message outside a request")),
         }
-        Ok(())
     }
 
     fn receive(&mut self, stream: &mut impl Read, joined: &Joined, channel: u16) -> io::Result<()> {
         match joined.receive_data(stream)? {
             Incoming::Channel(id, data) if id == channel => self.push_chunk(&data),
             Incoming::Channel(id, data) if id == joined.global_channel => {
-                active::check_server_error(&data)?;
-                self.windows.receive(&data)
+                if let Some(rendering) = &mut self.rendering {
+                    active::update_desktop(
+                        &data,
+                        rendering.display.share_id,
+                        &mut rendering.graphics,
+                    )?;
+                } else {
+                    active::check_server_error(&data)?;
+                }
+                self.window_updates(&data)
             }
             Incoming::FastPath(update) => self.fast_path(&update),
             Incoming::Channel(id, _) => Err(invalid(format!("unexpected MCS channel {}", id))),
@@ -216,7 +269,15 @@ impl Client {
     }
 
     pub fn fast_path(&mut self, update: &[u8]) -> io::Result<()> {
-        self.windows.receive_fast_path(update)
+        self.windows.receive_fast_path(update)?;
+        if let Some(rendering) = &mut self.rendering {
+            rendering.graphics.fast_path(update)?;
+        }
+        Ok(())
+    }
+
+    pub fn window_updates(&mut self, update: &[u8]) -> io::Result<()> {
+        self.windows.receive(update)
     }
 }
 

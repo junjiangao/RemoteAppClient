@@ -1,7 +1,7 @@
 mod geometry;
 
 use super::{fast_path, invalid};
-use geometry::Geometry;
+pub use geometry::Geometry;
 use std::collections::BTreeMap;
 use std::io;
 
@@ -16,6 +16,7 @@ const CACHED_ICON: u32 = 0x8000_0000;
 struct Window {
     close_requested: bool,
     geometry: Geometry,
+    revision: u64,
 }
 
 #[derive(Default)]
@@ -23,6 +24,7 @@ pub struct Windows {
     open: BTreeMap<u32, Window>,
     fragments: Option<Vec<u8>>,
     trace_geometry: bool,
+    revision: u64,
 }
 
 impl Windows {
@@ -31,6 +33,21 @@ impl Windows {
             trace_geometry,
             ..Self::default()
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn geometries(&self) -> impl Iterator<Item = (u32, u64, &Geometry, bool)> {
+        self.open.iter().map(|(&id, window)| {
+            (
+                id,
+                window.revision,
+                &window.geometry,
+                window.close_requested,
+            )
+        })
     }
 
     pub fn receive(&mut self, packet: &[u8]) -> io::Result<()> {
@@ -131,6 +148,7 @@ impl Windows {
         match flags & (NEW | DELETED) {
             DELETED if order.len() == 11 => {
                 if self.open.remove(&id).is_some() {
+                    self.revision = self.revision.wrapping_add(1);
                     println!("RAIL window {:#x} deleted", id);
                 }
                 return Ok(());
@@ -154,8 +172,12 @@ impl Windows {
             println!("RAIL window {:#x} created", id);
         }
         if let Some(geometry) = geometry {
-            if window.geometry.apply(geometry) && self.trace_geometry {
-                window.geometry.trace(id);
+            if window.geometry.apply(geometry) {
+                self.revision = self.revision.wrapping_add(1);
+                window.revision = self.revision;
+                if self.trace_geometry {
+                    window.geometry.trace(id);
+                }
             }
         }
         Ok(())

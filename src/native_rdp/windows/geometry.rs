@@ -1,4 +1,7 @@
-use crate::native_rdp::invalid;
+use crate::native_rdp::{
+    graphics::{Rect, Viewport},
+    invalid,
+};
 use std::io;
 
 const OWNER: u32 = 0x0000_0002;
@@ -52,7 +55,7 @@ type Extent = (u32, u32);
 type Region = Vec<[u16; 4]>;
 
 #[derive(Default, PartialEq, Eq)]
-pub(super) struct Geometry {
+pub struct Geometry {
     styles: Option<(u32, u32)>,
     show: Option<u8>,
     client_origin: Option<Point>,
@@ -65,6 +68,7 @@ pub(super) struct Geometry {
     shape: Option<Region>,
     visible_origin: Option<Point>,
     visible: Option<Region>,
+    title: Option<String>,
 }
 
 impl Geometry {
@@ -86,7 +90,7 @@ impl Geometry {
         field!(OWNER, reader.fixed::<4>());
         let styles = field!(STYLES, reader.extent());
         let show = field!(SHOW, reader.fixed::<1>()).map(|bytes| bytes[0]);
-        field!(TITLE, reader.skip_string());
+        let title = field!(TITLE, reader.title());
         let client_origin = field!(CLIENT_ORIGIN, reader.point());
         let client_size = field!(CLIENT_SIZE, reader.extent());
         let margins_x = field!(MARGINS_X, reader.extent());
@@ -120,6 +124,7 @@ impl Geometry {
             shape,
             visible_origin,
             visible,
+            title,
         }))
     }
 
@@ -146,8 +151,63 @@ impl Geometry {
             shape,
             visible_origin,
             visible,
+            title,
         );
         changed
+    }
+
+    pub fn viewport(&self) -> Option<Viewport> {
+        if matches!(self.show, Some(0 | 2)) {
+            return None;
+        }
+        let (x, y) = self.origin?;
+        let (width, height) = self.size?;
+        if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+            return None;
+        }
+        Some(Viewport {
+            x,
+            y,
+            width: width as u16,
+            height: height as u16,
+        })
+    }
+
+    pub fn title_text(&self) -> Option<&str> {
+        self.title.as_deref().filter(|value| !value.is_empty())
+    }
+
+    pub fn regions(&self, viewport: Viewport, desktop: Rect) -> Vec<Rect> {
+        let bounds = match viewport.framebuffer_rect().intersect(desktop) {
+            Some(bounds) => bounds,
+            None => return Vec::new(),
+        };
+        let region = self
+            .visible
+            .as_ref()
+            .or_else(|| self.shape.as_ref().filter(|shape| !shape.is_empty()));
+        let (x, y) = if self.visible.is_some() {
+            self.visible_origin.unwrap_or((viewport.x, viewport.y))
+        } else {
+            (viewport.x, viewport.y)
+        };
+        match region {
+            None => vec![bounds],
+            Some(rects) => rects
+                .iter()
+                .filter_map(|rect| {
+                    let position = |offset: i32, relative: u16| {
+                        (i64::from(offset) + i64::from(relative)).max(0) as usize
+                    };
+                    bounds.intersect(Rect {
+                        left: position(x, rect[0]),
+                        top: position(y, rect[1]),
+                        right: position(x, rect[2]),
+                        bottom: position(y, rect[3]),
+                    })
+                })
+                .collect(),
+        }
     }
 
     pub fn trace(&self, id: u32) {
@@ -198,15 +258,32 @@ impl<'a> Reader<'a> {
         ))
     }
 
-    fn skip_string(&mut self) -> io::Result<()> {
+    fn string_bytes(&mut self) -> io::Result<&'a [u8]> {
         let size = usize::from(u16::from_le_bytes(self.fixed()?));
         if size % 2 != 0 {
             return Err(invalid("odd UTF-16 byte count in RAIL window information"));
         }
-        self.take(size)?;
+        self.take(size)
+    }
+
+    fn skip_string(&mut self) -> io::Result<()> {
+        self.string_bytes()?;
         Ok(())
     }
 
+    fn title(&mut self) -> io::Result<String> {
+        let bytes = self.string_bytes()?;
+        if bytes.len() > 520 {
+            return Err(invalid("RAIL window title exceeds 520 UTF-16 bytes"));
+        }
+        let value = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+        Ok(char::decode_utf16(value)
+            .map(|character| character.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .filter(|character| !character.is_control())
+            .collect())
+    }
     fn region(&mut self) -> io::Result<Region> {
         let count = usize::from(u16::from_le_bytes(self.fixed()?));
         let bytes = self.take(count * 8)?;
@@ -249,5 +326,41 @@ mod tests {
         assert_eq!(geometry.visible, Some(vec![]));
         assert_eq!(geometry.origin, Some((-400, 200)));
         assert!(!geometry.apply(Geometry::read(VISIBILITY, &[0, 0]).unwrap().unwrap()));
+    }
+
+    #[test]
+    fn clips_visibility_using_its_own_origin_and_the_framebuffer() {
+        let mut geometry = Geometry {
+            origin: Some((-8, 7)),
+            size: Some((20, 18)),
+            visible_origin: Some((-2, 10)),
+            visible: Some(vec![[0, 0, 16, 12]]),
+            shape: Some(vec![[0, 0, 20, 18]]),
+            ..Geometry::default()
+        };
+        let desktop = Rect {
+            left: 0,
+            top: 0,
+            right: 32,
+            bottom: 32,
+        };
+        let window = geometry.viewport().unwrap();
+        assert_eq!(
+            geometry.regions(window, desktop),
+            vec![Rect {
+                left: 0,
+                top: 10,
+                right: 12,
+                bottom: 22,
+            }]
+        );
+
+        geometry.visible = Some(Vec::new());
+        assert!(geometry.regions(window, desktop).is_empty());
+        geometry.visible = None;
+        assert_eq!(
+            geometry.regions(window, desktop),
+            vec![window.framebuffer_rect()]
+        );
     }
 }
