@@ -50,6 +50,11 @@ pub fn activate(
     let caps = &demand[8 + source_size..8 + source_size + set_size];
     let caps = capabilities(caps, requires_rail)?;
     let (bpp, width, height) = caps.bitmap;
+    let icon_caches = match (requires_rail, render) {
+        (true, true) => Some(rail.enable_icons(caps.icon_caches)),
+        (true, false) => Some((0, 0)),
+        _ => None,
+    };
     let mut graphics = if render {
         let mut graphics = Graphics::new(width, height, bpp)?;
         if requires_rail {
@@ -62,7 +67,7 @@ pub fn activate(
     let confirm = confirm_active(
         share_id,
         caps.bitmap,
-        requires_rail,
+        icon_caches,
         settings.keyboard_layout,
         render,
     );
@@ -289,6 +294,7 @@ struct ServerCapabilities {
     bitmap: (u16, u16, u16),
     refresh_rect: bool,
     input_flags: u16,
+    icon_caches: (u8, u16),
 }
 
 fn capabilities(mut caps: &[u8], requires_rail: bool) -> io::Result<ServerCapabilities> {
@@ -299,6 +305,7 @@ fn capabilities(mut caps: &[u8], requires_rail: bool) -> io::Result<ServerCapabi
     let mut input_flags = 0;
     let mut has_rail = false;
     let mut has_window_list = false;
+    let mut icon_caches = (0, 0);
     for _ in 0..count {
         if caps.len() < 4 {
             return Err(invalid("truncated RDP capability header"));
@@ -325,6 +332,7 @@ fn capabilities(mut caps: &[u8], requires_rail: bool) -> io::Result<ServerCapabi
             has_rail = caps[4] & 1 != 0;
         } else if kind == 24 && size == 11 {
             has_window_list = caps[4..8] != [0; 4];
+            icon_caches = (caps[8], u16::from_le_bytes([caps[9], caps[10]]));
         }
         caps = &caps[size..];
     }
@@ -344,6 +352,7 @@ fn capabilities(mut caps: &[u8], requires_rail: bool) -> io::Result<ServerCapabi
             bitmap,
             refresh_rect,
             input_flags,
+            icon_caches,
         })
         .ok_or_else(|| invalid("Demand Active omitted valid RDP bitmap settings"))
 }
@@ -383,7 +392,7 @@ pub fn send_data(
 fn confirm_active(
     share: u32,
     (bpp, width, height): (u16, u16, u16),
-    rail: bool,
+    icon_caches: Option<(u8, u16)>,
     keyboard_layout: u32,
     desktop: bool,
 ) -> Vec<u8> {
@@ -396,7 +405,7 @@ fn confirm_active(
     let mut general = [0; 20];
     general[0] = 4; // OSMAJORTYPE_UNIX
     general[5] = 2; // TS_CAPS_PROTOCOLVERSION
-    if rail || desktop {
+    if icon_caches.is_some() || desktop {
         general[10] = 1; // FASTPATH_OUTPUT_SUPPORTED
     }
     if desktop {
@@ -433,9 +442,10 @@ fn confirm_active(
     add(15, &[0; 4]); // no advanced brush support
     add(16, &[0; 48]); // no glyph cache
     add(20, &[0; 4]); // no virtual channel compression
-    if rail {
+    if let Some((caches, entries)) = icon_caches {
         add(23, &1u32.to_le_bytes()); // TS_RAIL_LEVEL_SUPPORTED
-        add(24, &[1, 0, 0, 0, 0, 0, 0]); // Window List, no icon caches
+        let [lo, hi] = entries.to_le_bytes();
+        add(24, &[1, 0, 0, 0, caches, lo, hi]); // Window List
     }
     if desktop {
         add(26, &MAX_FAST_UPDATE.to_le_bytes());
@@ -446,7 +456,7 @@ fn confirm_active(
     data.extend_from_slice(&4u16.to_le_bytes()); // source descriptor size
     data.extend_from_slice(&((caps.len() + 4) as u16).to_le_bytes());
     data.extend_from_slice(b"RAC\0");
-    let count = 9 + 2 * u8::from(rail) + u8::from(desktop);
+    let count = 9 + 2 * u8::from(icon_caches.is_some()) + u8::from(desktop);
     data.extend_from_slice(&[count, 0, 0, 0]); // capability count and padding
     data.extend(caps);
     data

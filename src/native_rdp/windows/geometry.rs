@@ -56,6 +56,7 @@ type Region = Vec<[u16; 4]>;
 
 #[derive(Default, PartialEq, Eq)]
 pub struct Geometry {
+    owner: Option<u32>,
     styles: Option<(u32, u32)>,
     show: Option<u8>,
     client_origin: Option<Point>,
@@ -87,7 +88,7 @@ impl Geometry {
             };
         }
         // [MS-RDPERP] 2.2.1.3.1.2.1 lays fields out in this order, independent of flag value.
-        field!(OWNER, reader.fixed::<4>());
+        let owner = field!(OWNER, reader.fixed::<4>()).map(u32::from_le_bytes);
         let styles = field!(STYLES, reader.extent());
         let show = field!(SHOW, reader.fixed::<1>()).map(|bytes| bytes[0]);
         let title = field!(TITLE, reader.title());
@@ -112,6 +113,7 @@ impl Geometry {
             return Err(invalid("trailing bytes in RAIL window information"));
         }
         Ok(Some(Self {
+            owner,
             styles,
             show,
             client_origin,
@@ -139,6 +141,7 @@ impl Geometry {
             };
         }
         apply!(
+            owner,
             styles,
             show,
             client_origin,
@@ -157,7 +160,7 @@ impl Geometry {
     }
 
     pub fn viewport(&self) -> Option<Viewport> {
-        if matches!(self.show, Some(0 | 2)) {
+        if self.show == Some(0) {
             return None;
         }
         let (x, y) = self.origin?;
@@ -175,6 +178,17 @@ impl Geometry {
 
     pub fn title_text(&self) -> Option<&str> {
         self.title.as_deref().filter(|value| !value.is_empty())
+    }
+
+    pub fn skip_taskbar(&self) -> bool {
+        const TOOL_WINDOW: u32 = 0x0000_0080;
+        const APP_WINDOW: u32 = 0x0004_0000;
+        let extended = self.styles.map_or(0, |(_, extended)| extended);
+        extended & APP_WINDOW == 0 && (extended & TOOL_WINDOW != 0 || self.owner.unwrap_or(0) != 0)
+    }
+
+    pub fn minimized(&self) -> bool {
+        self.show == Some(2)
     }
 
     pub fn regions(&self, viewport: Viewport, desktop: Rect) -> Vec<Rect> {
@@ -228,10 +242,10 @@ impl Geometry {
     }
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(super) struct Reader<'a>(pub(super) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, size: usize) -> io::Result<&'a [u8]> {
+    pub(super) fn take(&mut self, size: usize) -> io::Result<&'a [u8]> {
         let bytes = self
             .0
             .get(..size)
@@ -266,7 +280,7 @@ impl<'a> Reader<'a> {
         self.take(size)
     }
 
-    fn skip_string(&mut self) -> io::Result<()> {
+    pub(super) fn skip_string(&mut self) -> io::Result<()> {
         self.string_bytes()?;
         Ok(())
     }

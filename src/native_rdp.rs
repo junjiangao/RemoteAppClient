@@ -206,7 +206,7 @@ pub fn view(
             graphics.bounds,
             graphics::Viewport::desktop(graphics.bounds),
             &title,
-            true,
+            None,
         )
         .map_err(|error| error.to_string())?;
     println!("{}", report);

@@ -1,22 +1,28 @@
 mod geometry;
+mod icon;
 
 use super::{fast_path, invalid};
 pub use geometry::Geometry;
+pub use icon::Icons;
 use std::collections::BTreeMap;
 use std::io;
 
 const WINDOW_ORDER: u8 = (0x0b << 2) | 0x02;
 const TYPE_WINDOW: u32 = 0x0100_0000;
+const TYPE_NOTIFY: u32 = 0x0200_0000;
 const NEW: u32 = 0x1000_0000;
 const DELETED: u32 = 0x2000_0000;
 const ICON: u32 = 0x4000_0000;
 const CACHED_ICON: u32 = 0x8000_0000;
+const LARGE_ICON: u32 = 0x0000_2000;
+const OVERLAY_ICON: u32 = 0x0010_0000;
 
 #[derive(Default)]
-struct Window {
-    close_requested: bool,
-    geometry: Geometry,
-    revision: u64,
+pub struct Window {
+    pub close_requested: bool,
+    pub geometry: Geometry,
+    pub revision: u64,
+    pub icons: Icons,
 }
 
 #[derive(Default)]
@@ -25,6 +31,7 @@ pub struct Windows {
     fragments: Option<Vec<u8>>,
     trace_geometry: bool,
     revision: u64,
+    icon_cache: Option<icon::Cache>,
 }
 
 impl Windows {
@@ -39,15 +46,14 @@ impl Windows {
         self.revision
     }
 
-    pub fn geometries(&self) -> impl Iterator<Item = (u32, u64, &Geometry, bool)> {
-        self.open.iter().map(|(&id, window)| {
-            (
-                id,
-                window.revision,
-                &window.geometry,
-                window.close_requested,
-            )
-        })
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &Window)> {
+        self.open.iter().map(|(&id, window)| (id, window))
+    }
+
+    pub fn enable_icons(&mut self, server: (u8, u16)) -> (u8, u16) {
+        let counts = (server.0.min(3), server.1.min(32));
+        self.icon_cache = Some(icon::Cache::new(counts));
+        counts
     }
 
     pub fn receive(&mut self, packet: &[u8]) -> io::Result<()> {
@@ -139,7 +145,10 @@ impl Windows {
     fn receive_order(&mut self, order: &[u8]) -> io::Result<()> {
         let flags = u32::from_le_bytes([order[3], order[4], order[5], order[6]]);
         if flags & TYPE_WINDOW == 0 {
-            return Ok(()); // Desktop and notification-icon orders use the same header.
+            if flags & (TYPE_NOTIFY | ICON | CACHED_ICON | DELETED) == TYPE_NOTIFY | ICON {
+                self.cache_notification_icon(flags, order);
+            }
+            return Ok(());
         }
         if order.len() < 11 {
             return Err(invalid("missing RAIL window ID"));
@@ -157,6 +166,7 @@ impl Windows {
             _ => return Err(invalid("invalid RAIL window lifecycle flags")),
         }
         if flags & (ICON | CACHED_ICON) != 0 {
+            self.receive_icon(id, flags, &order[11..]);
             return Ok(());
         }
         let exists = self.open.contains_key(&id);
@@ -183,6 +193,47 @@ impl Windows {
         Ok(())
     }
 
+    fn receive_icon(&mut self, id: u32, flags: u32, data: &[u8]) {
+        let cache = match &mut self.icon_cache {
+            Some(cache) => cache,
+            None => return,
+        };
+        let icon = match flags & (ICON | CACHED_ICON) {
+            ICON => cache.insert(data),
+            CACHED_ICON => cache.get(data),
+            _ => None,
+        };
+        // Optional icon errors should leave existing graphics and icon intact.
+        if let (Some(window), Some(icon)) = (self.open.get_mut(&id), icon) {
+            if flags & OVERLAY_ICON == 0 && window.icons.set(flags & LARGE_ICON != 0, icon) {
+                self.revision = self.revision.wrapping_add(1);
+                window.revision = self.revision;
+            }
+        }
+    }
+
+    fn cache_notification_icon(&mut self, flags: u32, order: &[u8]) {
+        let _ = (|| {
+            let cache = self.icon_cache.as_mut()?;
+            let mut fields = geometry::Reader(order.get(15..)?);
+            if flags & 8 != 0 {
+                fields.take(4).ok()?; // Version
+            }
+            if flags & 1 != 0 {
+                fields.skip_string().ok()?;
+            }
+            if flags & 2 != 0 {
+                fields.take(8).ok()?; // Balloon timeout and flags
+                fields.skip_string().ok()?;
+                fields.skip_string().ok()?;
+            }
+            if flags & 4 != 0 {
+                fields.take(4).ok()?; // State
+            }
+            cache.insert(fields.0)
+        })();
+    }
+
     pub fn mark_close(&mut self, id: u32) -> bool {
         match self.open.get_mut(&id) {
             Some(window) if !window.close_requested => {
@@ -196,7 +247,7 @@ impl Windows {
 
 #[cfg(test)]
 mod tests {
-    use super::{Windows, DELETED, NEW, TYPE_WINDOW, WINDOW_ORDER};
+    use super::{Windows, CACHED_ICON, DELETED, ICON, NEW, TYPE_WINDOW, WINDOW_ORDER};
 
     fn window_order(flags: u32, id: u32) -> Vec<u8> {
         let mut order = vec![WINDOW_ORDER, 11, 0];
@@ -232,5 +283,40 @@ mod tests {
         windows.receive_fast_path(&first).unwrap();
         windows.receive_fast_path(&last).unwrap();
         assert!(windows.mark_close(75));
+    }
+
+    #[test]
+    fn reuses_a_cached_icon_without_overwriting_other_windows() {
+        let mut windows = Windows::default();
+        assert_eq!(windows.enable_icons((4, 24)), (3, 24));
+        for id in [50, 51] {
+            windows.receive_order(&window_order(NEW, id)).unwrap();
+        }
+        let mut inline = window_order(ICON, 50);
+        inline.extend([4, 0, 1, 32, 1, 0, 1, 0, 0, 0, 4, 0, 1, 2, 3, 255]);
+        inline[1] = inline.len() as u8;
+        windows.receive_orders(1, &inline).unwrap();
+        let mut cached = window_order(CACHED_ICON, 51);
+        cached.extend([4, 0, 1]);
+        cached[1] = cached.len() as u8;
+        windows.receive_orders(1, &cached).unwrap();
+        assert_eq!(
+            windows.open[&50].icons.images().next().unwrap().pixels,
+            [0xff030201]
+        );
+        assert_eq!(
+            windows.open[&51].icons.images().next().unwrap().pixels,
+            [0xff030201]
+        );
+        *inline.last_mut().unwrap() = 100;
+        windows.receive_orders(1, &inline).unwrap();
+        assert_eq!(
+            windows.open[&50].icons.images().next().unwrap().pixels,
+            [0x64030201]
+        );
+        assert_eq!(
+            windows.open[&51].icons.images().next().unwrap().pixels,
+            [0xff030201]
+        );
     }
 }

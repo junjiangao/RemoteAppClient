@@ -3,6 +3,7 @@ mod keyboard;
 use super::{
     graphics::{Rect, Viewport},
     input, invalid,
+    windows::Icons,
 };
 use std::ffi::CString;
 use std::io;
@@ -197,6 +198,8 @@ xlib! {
     atom = XInternAtom: fn(Display, *const c_char, c_int) -> Xid;
     protocols = XSetWMProtocols: fn(Display, Xid, *mut Xid, c_int) -> c_int;
     map = XMapWindow: fn(Display, Xid) -> c_int;
+    iconify = XIconifyWindow: fn(Display, Xid, c_int) -> c_int;
+    send_event = XSendEvent: fn(Display, Xid, c_int, c_long, *mut Event) -> c_int;
     destroy = XDestroyWindow: fn(Display, Xid) -> c_int;
     move_resize = XMoveResizeWindow: fn(Display, Xid, c_int, c_int, c_uint, c_uint) -> c_int;
     clear = XClearWindow: fn(Display, Xid) -> c_int;
@@ -301,6 +304,8 @@ pub enum WindowEvent {
     Expose,
     Close,
     Destroyed,
+    Mapped,
+    Unmapped,
     Focus(bool),
     Key {
         code: c_uint,
@@ -327,6 +332,16 @@ pub struct Connection {
     utf8_string: Xid,
     net_wm_name: Xid,
     motif_hints: Xid,
+    wm_class: Xid,
+    net_wm_icon: Xid,
+    net_wm_state: Xid,
+    skip_taskbar: Xid,
+}
+
+pub struct RemoteWindow<'a> {
+    pub id: u32,
+    pub icons: &'a Icons,
+    pub skip_taskbar: bool,
 }
 
 impl Connection {
@@ -350,6 +365,10 @@ impl Connection {
             utf8_string: atom(b"UTF8_STRING\0"),
             net_wm_name: atom(b"_NET_WM_NAME\0"),
             motif_hints: atom(b"_MOTIF_WM_HINTS\0"),
+            wm_class: atom(b"WM_CLASS\0"),
+            net_wm_icon: atom(b"_NET_WM_ICON\0"),
+            net_wm_state: atom(b"_NET_WM_STATE\0"),
+            skip_taskbar: atom(b"_NET_WM_STATE_SKIP_TASKBAR\0"),
             lib,
             display,
             keyboard,
@@ -393,6 +412,8 @@ impl Connection {
                 }
                 12 => WindowEvent::Expose,
                 17 => WindowEvent::Destroyed,
+                18 => WindowEvent::Unmapped,
+                19 => WindowEvent::Mapped,
                 33 => {
                     let message = event.client_message;
                     if message.message_type != self.protocols
@@ -414,7 +435,7 @@ impl Connection {
         bounds: Rect,
         viewport: Viewport,
         title: &str,
-        decorated: bool,
+        remote: Option<RemoteWindow<'_>>,
     ) -> io::Result<Window<'_>> {
         const ZPIXMAP: c_int = 2;
         const EXPOSE_MASK: c_long = 1 << 15;
@@ -473,7 +494,7 @@ impl Connection {
                 id,
                 EXPOSE_MASK | STRUCTURE_NOTIFY_MASK | FOCUS_CHANGE_MASK | INPUT_MASK,
             );
-            if !decorated {
+            if remote.is_some() {
                 // MWM_HINTS_DECORATIONS is present and its value is zero.
                 let hints = [2 as c_ulong, 0, 0, 0, 0];
                 (x.property)(
@@ -497,6 +518,14 @@ impl Connection {
                 live: true,
             };
             window.set_title(title)?;
+            if let Some(remote) = remote {
+                window.set_class(remote.id);
+                window.set_icons(remote.icons);
+                if remote.skip_taskbar {
+                    window.set_property32(self.net_wm_state, 4, &[self.skip_taskbar]);
+                    // XA_ATOM
+                }
+            }
             (x.map)(display, id);
             (x.flush)(display);
             Ok(window)
@@ -563,6 +592,98 @@ impl Window<'_> {
             );
         }
         Ok(())
+    }
+
+    fn set_class(&self, remote_id: u32) {
+        // Distinct classes keep class-grouping taskbars from merging unrelated remote windows.
+        let class = format!("remoteapp-client-{}-{:x}", std::process::id(), remote_id);
+        let value = format!("{class}\0{class}\0");
+        let connection = self.connection;
+        unsafe {
+            (connection.lib.property)(
+                connection.display,
+                self.id,
+                connection.wm_class,
+                31, // XA_STRING
+                8,
+                0,
+                value.as_ptr(),
+                value.len() as c_int,
+            );
+        }
+    }
+
+    pub fn set_icons(&self, icons: &Icons) {
+        let mut values = Vec::new();
+        for icon in icons.images() {
+            values.extend([c_ulong::from(icon.width), c_ulong::from(icon.height)]);
+            values.extend(icon.pixels.iter().copied().map(c_ulong::from));
+        }
+        if !values.is_empty() {
+            self.set_property32(self.connection.net_wm_icon, 6, &values); // XA_CARDINAL
+        }
+    }
+
+    fn set_property32(&self, property: Xid, kind: Xid, values: &[c_ulong]) {
+        // Xlib expects longs in memory for format 32, including when a long is 64 bits.
+        let connection = self.connection;
+        unsafe {
+            (connection.lib.property)(
+                connection.display,
+                self.id,
+                property,
+                kind,
+                32,
+                0,
+                values.as_ptr().cast(),
+                values.len() as c_int,
+            );
+        }
+    }
+
+    pub fn set_skip_taskbar(&self, skip: bool) {
+        let connection = self.connection;
+        let x = &connection.lib;
+        let mut event = Event { pad: [0; 24] };
+        event.client_message = ClientMessage {
+            kind: 33,
+            serial: 0,
+            send_event: 1,
+            display: connection.display,
+            window: self.id,
+            message_type: connection.net_wm_state,
+            format: 32,
+            data: [
+                c_long::from(skip),
+                connection.skip_taskbar as c_long,
+                0,
+                1,
+                0,
+            ],
+        };
+        unsafe {
+            let root = (x.root)(connection.display, (x.screen)(connection.display));
+            (x.send_event)(
+                connection.display,
+                root,
+                0,
+                (1 << 19) | (1 << 20),
+                &mut event,
+            );
+        }
+    }
+
+    pub fn set_minimized(&self, minimized: bool) {
+        let connection = self.connection;
+        let x = &connection.lib;
+        let display = connection.display;
+        unsafe {
+            if minimized {
+                (x.iconify)(display, self.id, (x.screen)(display));
+            } else {
+                (x.map)(display, self.id);
+            }
+        }
     }
 
     pub fn clear(&self) {

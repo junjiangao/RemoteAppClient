@@ -49,6 +49,10 @@ impl Client {
         self.rendering = Some(Box::new(Rendering { display, graphics }));
     }
 
+    pub fn enable_icons(&mut self, server: (u8, u16)) -> (u8, u16) {
+        self.windows.enable_icons(server)
+    }
+
     pub fn render_state(&mut self) -> Option<(&Windows, &mut Rendering)> {
         self.rendering
             .as_deref_mut()
@@ -198,10 +202,18 @@ impl Client {
         if !self.windows.mark_close(id) {
             return Ok(false);
         }
-        let mut request = id.to_le_bytes().to_vec();
-        request.extend_from_slice(&0xf060u16.to_le_bytes()); // SC_CLOSE
-        send(stream, joined, channel, SYSTEM_COMMAND, &request)?;
+        system_command(stream, joined, channel, id, 0xf060)?; // SC_CLOSE
         Ok(true)
+    }
+
+    pub fn restore_window(
+        &self,
+        stream: &mut impl Write,
+        joined: &Joined,
+        channel: u16,
+        id: u32,
+    ) -> io::Result<()> {
+        system_command(stream, joined, channel, id, 0xf120) // SC_RESTORE
     }
 
     pub fn activate_window(
@@ -283,6 +295,18 @@ impl Client {
 
 fn unicode(value: &str) -> Vec<u8> {
     value.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+fn system_command(
+    stream: &mut impl Write,
+    joined: &Joined,
+    channel: u16,
+    id: u32,
+    command: u16,
+) -> io::Result<()> {
+    let mut request = id.to_le_bytes().to_vec();
+    request.extend_from_slice(&command.to_le_bytes());
+    send(stream, joined, channel, SYSTEM_COMMAND, &request)
 }
 
 fn send(
