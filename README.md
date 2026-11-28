@@ -1,6 +1,6 @@
 # RemoteAppClient
 
-在 Linux 上连接 Windows 远程桌面，或以独立窗口运行服务器发布的 RemoteApp。Rust CLI 负责连接参数、微软 `.rdp` 文件导入和后端进程管理。系统安装的 FreeRDP X11 客户端负责 RDP、NLA/TLS、RAIL 及图形窗口。支持 X11 和启用 XWayland 的 Wayland 会话。
+RemoteAppClient 面向 Linux 上的 Windows 远程桌面和 RemoteApp。主分支开发自研 Rust RDP 栈，目标是完全接管连接、认证、显示和输入。上一版 FreeRDP 实现保存在 [legacy-freerdp](https://github.com/junjiangao/RemoteAppClient/tree/legacy-freerdp)。
 
 ## 自研 RDP 连接测试
 
@@ -21,7 +21,9 @@ remoteapp-client probe rds.example.net --active --path 'C:\Program Files\Tools\V
 | 默认 | TPKT/X.224 和安全协议协商，包括服务端拒绝原因。 |
 | `--tls` | TLS 1.2 或更新版本，校验证书信任链和服务器 DNS 名称或 IP 地址。支持选择 CredSSP 的服务器，完成 TLS 握手后结束。 |
 | `--mcs` | 在允许 TLS 登录的服务器上交换 MCS/GCC 基础设置，加入用户通道和全局通道。 |
-| `--active` | 在允许 TLS 登录、直接返回 `STATUS_VALID_CLIENT` 的服务器上完成基础能力交换和会话激活。该测试以空凭据交换客户端设置。 |
+| `--active` | 完成基础能力交换和会话激活。没有指定账号时使用 TLS 直连。指定账号时使用 CredSSP/NLA。服务器当前须直接返回 `STATUS_VALID_CLIENT`。 |
+| `--user USER` / `--domain DOMAIN` | 登录 Windows 账号。也可把账号写为 `DOMAIN\username`。首次连接在终端输入密码。 |
+| `--password-stdin` | 为首次连接从标准输入读取一行密码，适合由脚本或密码管理器通过管道传入。 |
 | `--launch APP` | 配合 `--active` 测试 RAIL 应用启动请求。可重复指定应用，`--args` 绑定前一个应用。输出每个请求的服务端返回码。 |
 | `--path EXE` | 直接指定 Windows 服务端的绝对程序路径，支持盘符路径和 UNC 路径。可与别名混用，`--args` 绑定前一个程序。 |
 | `--keep-alive` | 保持测试连接和应用启动队列，可先建立空会话。后续命令可用相同地址和 CA 配置，向已有连接提交单个或多个应用。服务端返回码由持有连接的进程输出。 |
@@ -48,7 +50,7 @@ remoteapp-client probe rds.example.net --close-window 0x32
 
 默认配置下，完全无回应的空闲 TCP 连接通常约在 60 秒后被内核判定失联。正常回应探测的连接可以持续保持，客户端没有固定的会话到期时间。
 
-测试模式可验证服务端的启动回执，以及慢路径或快速路径 Orders Update 中的 RAIL 窗口创建和删除事件。关闭确认以服务端的删除事件为准。开发分支仍需实现 CredSSP、RDS 许可证申请、图形渲染、输入和本地窗口映射。FreeRDP 用于参考和互操作对照。`connect`、`app` 和普通 `open` 命令使用下面的发布版后端。
+测试模式可验证服务端的启动回执，以及慢路径或快速路径 Orders Update 中的 RAIL 窗口创建和删除事件。关闭确认以服务端的删除事件为准。自研直连使用 OpenSSL 提供 TLS 和密码学原语，RDP、CredSSP 与 NTLMv2 协议由 Rust 实现。RDS 许可证申请、RD Gateway、图形渲染、输入和本地窗口映射仍在开发中。`connect`、`app` 和普通 `open` 暂使用兼容后端。
 
 ### 从 .rdp 文件启动自研 RemoteApp
 
@@ -56,6 +58,7 @@ remoteapp-client probe rds.example.net --close-window 0x32
 
 ```text
 full address:s:rds.example.net
+username:s:CONTOSO\alice
 remoteapplicationmode:i:1
 remoteapplicationprogram:s:C:\Program Files\Tools\Viewer.exe
 remoteapplicationcmdline:s:"D:\Docs\报告 1.pdf" --mode=preview
@@ -64,9 +67,12 @@ remoteapplicationcmdline:s:"D:\Docs\报告 1.pdf" --mode=preview
 ```sh
 remoteapp-client open Viewer.rdp --native --keep-alive
 remoteapp-client open Editor.rdp Player.rdp --native --keep-alive
+remoteapp-client probe rds.example.net --active --keep-alive --user 'CONTOSO\alice'
 ```
 
-同一条命令的多个文件应指向同一服务器和端口。带 `--keep-alive` 的文件启动可复用相同端点和 CA 配置的 `probe` 或 `open --native` 会话。自研入口目前适用于能用空凭据完成 TLS 和基础 RDS 激活的直连服务端。包含账号、RD Gateway 或连接代理路由的文件可用发布版后端的 `open` 入口。
+同一批文件应使用相同的服务器、端口和账号。带 `--keep-alive` 的文件启动可复用相同端点、账号及 CA 配置的 `probe` 或 `open --native` 会话。追加请求复用已认证的会话，由首个进程处理，无需再次输入密码。
+
+账号登录需要服务端允许 NTLMv2，并支持带随机数绑定的 CredSSP v5 或更新版本。公网或企业证书通过系统 CA 验证，也可用 `--ca-file` 指定受信的内部 CA。密码通过终端或标准输入提供。自研入口支持直连，包含 RD Gateway 或连接代理路由的文件需要兼容后端。
 
 ## 安装
 

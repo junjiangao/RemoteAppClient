@@ -222,7 +222,7 @@ fn launches_an_explicit_windows_path_with_separate_arguments() {
 }
 
 #[test]
-fn native_profiles_reject_connection_mismatches_and_unsupported_identity() {
+fn native_profiles_reject_mixed_hosts_accounts_and_unsupported_routes() {
     let fixture = Fixture::new();
     let first = fixture.path.join("First App.rdp");
     let second = fixture.path.join("Second App.rdp");
@@ -238,7 +238,7 @@ fn native_profiles_reject_connection_mismatches_and_unsupported_identity() {
         ),
         (
             "full address:s:rds.example.test\nusername:s:alice\nremoteapplicationprogram:s:||second\n",
-            "profile contains a username or domain",
+            "Windows account must match the first profile",
         ),
         (
             "full address:s:rds.example.test\ngatewayhostname:s:gw.example.test\nremoteapplicationprogram:s:||second\n",

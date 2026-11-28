@@ -5,6 +5,7 @@ mod session;
 mod shared;
 
 use backend::{Backend, Certificate, LogLevel, Performance, RunOptions};
+use native_rdp::{Account, Password};
 use session::{
     application_program, validate_value, windows_program_path, Application, Endpoint, Gateway,
     Session,
@@ -49,6 +50,7 @@ Options:
   --version          Show version
 
 Native options:
+  --password-stdin            Read one password line for a new CredSSP session
   --connect-timeout SECONDS   Deadline for each setup attempt (default 10)
   --response-timeout SECONDS  Deadline for each RAIL launch result (default 10)
   --retries COUNT             Additional transient setup retries (default 2)
@@ -181,19 +183,24 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             _ => native.apply(&option, &mut args)?,
         }
     }
+    let account = native.account(None, None)?;
     if let Some(id) = close_window {
         native.validate()?;
-        if depth != ProbeDepth::Negotiation || !launches.is_empty() || native.keep_alive {
+        if depth != ProbeDepth::Negotiation
+            || !launches.is_empty()
+            || native.keep_alive
+            || native.password_stdin
+        {
             return Err(
                 "--close-window requires an existing native session and cannot start one"
                     .to_owned(),
             );
         }
-        shared::close_native_window(&endpoint, native.ca_file.as_deref(), id)?;
+        shared::close_native_window(&endpoint, native.ca_file.as_deref(), account.as_ref(), id)?;
         println!("Submitted a close request for RAIL window {:#x}.", id);
         return Ok(0);
     }
-    run_native(&endpoint, depth, &launches, &native)
+    run_native(&endpoint, depth, &launches, &native, account.as_ref())
 }
 
 #[derive(Default)]
@@ -202,6 +209,9 @@ struct NativeOptions {
     keep_alive: bool,
     configured_keepalive: bool,
     timing: native_rdp::Timing,
+    user: Option<String>,
+    domain: Option<String>,
+    password_stdin: bool,
 }
 
 impl NativeOptions {
@@ -212,6 +222,19 @@ impl NativeOptions {
     ) -> Result<(), String> {
         match option.to_str() {
             Some("--keep-alive") => self.keep_alive = true,
+            Some("--password-stdin") => self.password_stdin = true,
+            Some(option @ ("--user" | "-u" | "--domain" | "-d")) => {
+                let value = args
+                    .next()
+                    .and_then(|value| value.into_string().ok())
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| format!("{} requires a nonempty UTF-8 value", option))?;
+                if matches!(option, "--user" | "-u") {
+                    self.user = Some(value);
+                } else {
+                    self.domain = Some(value);
+                }
+            }
             Some("--ca-file") if self.ca_file.is_none() => {
                 self.ca_file = Some(args.next().ok_or("--ca-file requires a PEM file")?.into());
             }
@@ -248,6 +271,27 @@ impl NativeOptions {
         }
         Ok(())
     }
+
+    fn account(&self, user: Option<&str>, domain: Option<&str>) -> Result<Option<Account>, String> {
+        let qualified_override = self
+            .user
+            .as_deref()
+            .map_or(false, |name| name.contains('\\'));
+        let domain = if qualified_override {
+            self.domain.as_deref()
+        } else {
+            self.domain.as_deref().or(domain)
+        };
+        Account::parse(self.user.as_deref().or(user), domain)
+    }
+
+    fn password(&self, account: Option<&Account>) -> Result<Option<Password>, String> {
+        match (account, self.password_stdin) {
+            (Some(_), true) => Password::read_stdin().map(Some),
+            (Some(_), false) => Password::prompt().map(Some),
+            (None, _) => Ok(None),
+        }
+    }
 }
 
 fn run_native(
@@ -255,10 +299,17 @@ fn run_native(
     depth: native_rdp::ProbeDepth,
     launches: &[Application],
     options: &NativeOptions,
+    account: Option<&Account>,
 ) -> Result<i32, String> {
     use native_rdp::ProbeDepth;
 
     options.validate()?;
+    if account.is_none() && options.password_stdin {
+        return Err("--password-stdin requires a username".to_owned());
+    }
+    if account.is_some() && !matches!(depth, ProbeDepth::Mcs | ProbeDepth::Active) {
+        return Err("account login requires --mcs or --active".to_owned());
+    }
     let ca_file = options.ca_file.as_deref();
     if ca_file.is_some() && depth == ProbeDepth::Negotiation {
         return Err("--ca-file requires --tls, --mcs, or --active".to_owned());
@@ -270,7 +321,7 @@ fn run_native(
         return Err("--keep-alive requires --active".to_owned());
     }
     if options.keep_alive {
-        let mut owner = match shared::open_native(endpoint, ca_file, launches)? {
+        let mut owner = match shared::open_native(endpoint, ca_file, account, launches)? {
             shared::SessionAccess::Submitted => {
                 if launches.is_empty() {
                     println!("Native session already held for this endpoint.");
@@ -284,18 +335,30 @@ fn run_native(
             }
             shared::SessionAccess::Leader(owner) => owner,
         };
-        let result = native_rdp::probe(
-            endpoint,
-            depth,
-            ca_file,
-            &launches[..launches.len().min(1)],
-            Some(&mut owner),
-            &options.timing,
-        );
+        let result = options.password(account).and_then(|password| {
+            native_rdp::probe(
+                endpoint,
+                depth,
+                ca_file,
+                &launches[..launches.len().min(1)],
+                Some(&mut owner),
+                &options.timing,
+                account.zip(password),
+            )
+        });
         owner.finished();
         result
     } else {
-        native_rdp::probe(endpoint, depth, ca_file, launches, None, &options.timing)
+        let password = options.password(account)?;
+        native_rdp::probe(
+            endpoint,
+            depth,
+            ca_file,
+            launches,
+            None,
+            &options.timing,
+            account.zip(password),
+        )
     }
 }
 
@@ -400,12 +463,24 @@ fn open_native_profiles(
     }
 
     let mut apps = vec![native_profile_app(path, &mut session)?];
+    let account = options
+        .account(session.user.as_deref(), session.domain.as_deref())
+        .map_err(|reason| format!("{}: {}", path.display(), reason))?;
     for path in additional.iter().map(Path::new) {
         let mut next = rdp::read(path)?;
         let app = native_profile_app(path, &mut next)?;
-        if !session.same_connection(&next) {
+        let next_account = options
+            .account(next.user.as_deref(), next.domain.as_deref())
+            .map_err(|reason| format!("{}: {}", path.display(), reason))?;
+        if !session.endpoint.same_address(&next.endpoint, 3389) {
             return Err(format!(
                 "{}: server and port must match the first profile",
+                path.display()
+            ));
+        }
+        if next_account != account {
+            return Err(format!(
+                "{}: Windows account must match the first profile",
                 path.display()
             ));
         }
@@ -417,6 +492,7 @@ fn open_native_profiles(
         native_rdp::ProbeDepth::Active,
         &apps,
         &options,
+        account.as_ref(),
     )
 }
 
@@ -426,9 +502,6 @@ fn native_profile_app(path: &Path, session: &mut Session) -> Result<Application,
         return Err(error(
             "native RemoteApp requires a direct connection without RD Gateway or broker routing",
         ));
-    }
-    if session.user.is_some() || session.domain.is_some() {
-        return Err(error("native RemoteApp currently uses empty credentials; profile contains a username or domain"));
     }
     let mut app = session
         .app

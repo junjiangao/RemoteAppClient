@@ -12,6 +12,10 @@ impl Endpoint {
         &self.host
     }
 
+    pub fn same_address(&self, other: &Self, default_port: u16) -> bool {
+        self.identity(default_port) == other.identity(default_port)
+    }
+
     pub fn with_default_port(mut self, port: u16) -> Self {
         self.port = self.port.or(Some(port));
         self

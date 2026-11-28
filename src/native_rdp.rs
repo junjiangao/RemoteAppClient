@@ -1,4 +1,5 @@
 mod active;
+mod auth;
 mod mcs;
 mod rail;
 mod tls;
@@ -7,6 +8,7 @@ mod windows;
 
 use crate::session::{Application, Endpoint};
 use crate::shared::{self, NativeRequest, Owner};
+pub use auth::{Account, Password};
 use std::io::{self, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
@@ -65,6 +67,7 @@ pub fn probe(
     launches: &[Application],
     owner: Option<&mut Owner>,
     timing: &Timing,
+    login: Option<(&Account, Password)>,
 ) -> Result<i32, String> {
     for app in launches {
         shared::validate(app)?;
@@ -74,13 +77,15 @@ pub fn probe(
     let mut attempt = 0;
     let connection = loop {
         match establish(
-            &address,
-            endpoint.host(),
+            endpoint,
             depth,
             ca_file,
             !launches.is_empty() || owner.is_some(),
             owner.as_ref().map(|_| timing.keepalive),
             Deadline::after(timing.connect),
+            login
+                .as_ref()
+                .map(|(account, password)| (*account, password)),
         ) {
             Ok(connection) => break connection,
             Err(error) if transient(&error) && attempt < timing.retries => {
@@ -109,6 +114,7 @@ pub fn probe(
             }
         }
     };
+    drop(login);
 
     match connection {
         Established::Report(report) => {
@@ -159,29 +165,33 @@ pub fn probe(
 }
 
 fn establish(
-    address: &str,
-    host: &str,
+    endpoint: &Endpoint,
     depth: ProbeDepth,
     ca_file: Option<&Path>,
     remote_app: bool,
     keepalive: Option<Keepalive>,
     deadline: Deadline,
+    login: Option<(&Account, &Password)>,
 ) -> io::Result<Established> {
+    let address = endpoint.address();
+    let host = endpoint.host();
     let mut stream =
-        Socket::connect(address, deadline).map_err(|err| context("TCP connection", err))?;
+        Socket::connect(&address, deadline).map_err(|err| context("TCP connection", err))?;
     if let Some(keepalive) = keepalive {
         stream
             .enable_keepalive(keepalive)
             .map_err(|err| context("configure TCP keepalive", err))?;
     }
-    let requested = if matches!(depth, ProbeDepth::Mcs | ProbeDepth::Active) {
+    let requested = if login.is_some() {
+        PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX
+    } else if matches!(depth, ProbeDepth::Mcs | ProbeDepth::Active) {
         PROTOCOL_SSL
     } else {
         PROTOCOL_SSL | PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX
     };
     let selected =
         negotiate(&mut stream, requested).map_err(|err| context("RDP negotiation", err))?;
-    let result = format!("{} selected {}.", address, protocol_name(selected));
+    let mut result = format!("{} selected {}.", address, protocol_name(selected));
     if depth == ProbeDepth::Negotiation {
         return Ok(Established::Report(format!(
             "{} Probe stopped before authentication.",
@@ -201,8 +211,26 @@ fn establish(
         )));
     }
 
+    if let Some((account, password)) = login {
+        auth::authenticate(
+            &mut stream,
+            host,
+            account,
+            password,
+            selected == PROTOCOL_HYBRID_EX,
+        )
+        .map_err(|err| auth_error("CredSSP", err))?;
+        result.push_str(" CredSSP authenticated.");
+    }
+    let setup_error = |phase, err| {
+        if login.is_some() {
+            auth_error(phase, err)
+        } else {
+            context(phase, err)
+        }
+    };
     let joined =
-        mcs::connect(&mut stream, selected, remote_app).map_err(|err| context("MCS", err))?;
+        mcs::connect(&mut stream, selected, remote_app).map_err(|err| setup_error("MCS", err))?;
     let result = format!(
         "{} TLS verified. MCS joined user channel {} and global channel {}.",
         result, joined.user_id, joined.global_channel,
@@ -212,11 +240,11 @@ fn establish(
     }
     let mut rail = rail::Client::default();
     let share_id = active::activate(&mut stream, &joined, local_ip, &mut rail)
-        .map_err(|err| context("RDP activation", err))?;
+        .map_err(|err| setup_error("RDP activation", err))?;
     let report = format!("{} RDP share {:#x} activated.", result, share_id);
     if let Some(channel) = joined.rail_channel {
         rail.handshake(&mut stream, &joined, channel)
-            .map_err(|err| context("RAIL handshake", err))?;
+            .map_err(|err| setup_error("RAIL handshake", err))?;
         Ok(Established::Rail {
             report,
             stream,
@@ -227,6 +255,14 @@ fn establish(
     } else {
         Ok(Established::Report(report))
     }
+}
+
+fn auth_error(phase: &str, error: io::Error) -> io::Error {
+    // A logon may already have reached Windows. Do not retry the exchange.
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{}: {}", phase, error),
+    )
 }
 
 fn hold_rail(

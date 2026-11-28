@@ -1,9 +1,11 @@
 use crate::{
     backend::RunOptions,
+    native_rdp::Account,
     session::{Application, Endpoint, Session},
 };
 use std::env;
 use std::ffi::CString;
+use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::raw::{c_char, c_int};
@@ -283,11 +285,12 @@ pub fn open(
 pub fn open_native(
     endpoint: &Endpoint,
     ca_file: Option<&Path>,
+    account: Option<&Account>,
     launches: &[Application],
 ) -> Result<SessionAccess, String> {
     let first = launches.first();
     let extra = launches.get(1..).unwrap_or_default();
-    let identity = native_identity(endpoint, ca_file)?;
+    let identity = native_identity(endpoint, ca_file, account)?;
     let mut access = open_requests(identity, "strict", true, first, extra)?;
     if let SessionAccess::Leader(owner) = &mut access {
         owner.native_queue = Some(NativeQueue::default());
@@ -300,9 +303,10 @@ pub fn open_native(
 pub fn close_native_window(
     endpoint: &Endpoint,
     ca_file: Option<&Path>,
+    account: Option<&Account>,
     window_id: u32,
 ) -> Result<(), String> {
-    let identity = native_identity(endpoint, ca_file)?;
+    let identity = native_identity(endpoint, ca_file, account)?;
     let slot = runtime_slot(&identity).map_err(local_error)?;
     let _gate = take_gate(&slot).map_err(local_error)?;
     let lease = lock_file(&slot.join("lease")).map_err(local_error)?;
@@ -320,17 +324,25 @@ pub fn close_native_window(
     .map_err(local_error)
 }
 
-fn native_identity(endpoint: &Endpoint, ca_file: Option<&Path>) -> Result<Vec<u8>, String> {
+fn native_identity(
+    endpoint: &Endpoint,
+    ca_file: Option<&Path>,
+    account: Option<&Account>,
+) -> Result<Vec<u8>, String> {
     let trust_path = ca_file
         .map(fs::canonicalize)
         .transpose()
         .map_err(local_error)?;
-    Ok(format!(
+    let mut key = format!(
         "native-rdp-tls-v2\n{}\n{:?}",
         endpoint.address(),
         trust_path
-    )
-    .into_bytes())
+    );
+    if let Some(account) = account {
+        write!(&mut key, "\n{:?}, {:?}", account.domain, account.user)
+            .expect("writing to a String");
+    }
+    Ok(key.into_bytes())
 }
 
 fn open_requests(

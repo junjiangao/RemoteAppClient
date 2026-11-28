@@ -68,12 +68,17 @@ extern "C" {
     fn SSL_write(ssl: *mut Ssl, buffer: *const c_void, size: c_int) -> c_int;
     fn SSL_get_error(ssl: *const Ssl, result: c_int) -> c_int;
     fn SSL_pending(ssl: *const Ssl) -> c_int;
+    fn SSL_get_peer_cert_chain(ssl: *const Ssl) -> *mut c_void;
 }
 
 #[link(name = "crypto")]
 extern "C" {
     fn X509_VERIFY_PARAM_set1_ip_asc(param: *mut X509VerifyParam, ip: *const c_char) -> c_int;
     fn X509_verify_cert_error_string(error: c_long) -> *const c_char;
+    fn OPENSSL_sk_value(stack: *const c_void, index: c_int) -> *mut c_void;
+    fn X509_get0_pubkey_bitstr(cert: *const c_void) -> *mut c_void;
+    fn ASN1_STRING_get0_data(value: *const c_void) -> *const u8;
+    fn ASN1_STRING_length(value: *const c_void) -> c_int;
     fn ERR_clear_error();
     fn ERR_peek_error() -> c_ulong;
     fn ERR_get_error() -> c_ulong;
@@ -133,6 +138,32 @@ pub struct Stream {
 }
 
 impl Stream {
+    pub fn peer_public_key(&self) -> io::Result<Vec<u8>> {
+        let missing =
+            || io::Error::new(io::ErrorKind::InvalidData, "TLS server public key missing");
+        unsafe {
+            // On the client, the verified peer chain starts with the end-entity certificate.
+            let chain = SSL_get_peer_cert_chain(self.ssl.as_ptr());
+            if chain.is_null() {
+                return Err(missing());
+            }
+            let cert = OPENSSL_sk_value(chain, 0);
+            if cert.is_null() {
+                return Err(missing());
+            }
+            let key = X509_get0_pubkey_bitstr(cert);
+            if key.is_null() {
+                return Err(missing());
+            }
+            let bytes = ASN1_STRING_get0_data(key);
+            let length = ASN1_STRING_length(key);
+            if bytes.is_null() || !(1..=16_384).contains(&length) {
+                return Err(missing());
+            }
+            Ok(std::slice::from_raw_parts(bytes, length as usize).to_vec())
+        }
+    }
+
     pub fn set_deadline(&mut self, deadline: Deadline) {
         self.socket.deadline = deadline;
     }
