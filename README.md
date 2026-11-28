@@ -2,6 +2,16 @@
 
 在 Linux 上连接 Windows 远程桌面，或以独立窗口运行服务器发布的 RemoteApp。Rust CLI 负责连接参数、微软 `.rdp` 文件导入和后端进程管理。系统安装的 FreeRDP X11 客户端负责 RDP、NLA/TLS、RAIL 及图形窗口。支持 X11 和启用 XWayland 的 Wayland 会话。
 
+## 自研 RDP 连接协商
+
+开发分支上的 `remoteapp-client probe HOST[:PORT]` 直接连接 RDP 服务器，按微软 [MS-RDPBCGR](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/13757f8f-66db-4273-9d2c-385c33b1e483) 规范用 Rust 发送 TPKT/X.224 请求并报告服务器选定的安全协议或拒绝原因。默认端口为 3389。此命令可在无 FreeRDP、无图形环境的系统上运行，完成初始协商后即关闭连接。
+
+```sh
+remoteapp-client probe rds.example.net
+```
+
+自研客户端接下来需要实现 TLS/CredSSP 登录、RDP 会话激活、显示与输入，以及共享会话中的 RAIL 和窗口绘制。其协议依据为微软规范，FreeRDP 用于参考和互操作对照。当前开发分支的桌面和应用命令仍使用下面的发布版后端。
+
 ## 安装
 
 | Linux 环境 | 后端包 | 可执行文件 |

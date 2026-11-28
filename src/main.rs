@@ -1,4 +1,5 @@
 mod backend;
+mod native_rdp;
 mod rdp;
 mod session;
 mod shared;
@@ -17,6 +18,7 @@ Usage:
   remoteapp-client app HOST[:PORT] APP [APP ...] [OPTIONS]
   remoteapp-client app --profile FILE.rdp APP [APP ...] [OPTIONS]
   remoteapp-client open FILE.rdp [FILE.rdp ...] [OPTIONS]
+  remoteapp-client probe HOST[:PORT]
   remoteapp-client doctor
 
 Options:
@@ -58,6 +60,27 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
         None if subcommand.is_none() => print!("{}", HELP),
         Some("--help" | "-h" | "help") => print!("{}", HELP),
         Some("--version" | "-V") => println!("remoteapp-client {}", env!("CARGO_PKG_VERSION")),
+        Some("probe") => {
+            let destination = args.next().ok_or("probe requires HOST[:PORT]")?;
+            if destination == "--help" || destination == "-h" {
+                print!("{}", HELP);
+                return Ok(0);
+            }
+            if args.next().is_some() {
+                return Err("probe takes exactly one destination".to_owned());
+            }
+            let address = destination
+                .to_str()
+                .ok_or("host must be valid UTF-8")?
+                .parse::<session::Endpoint>()?
+                .with_default_port(3389)
+                .address();
+            let security = native_rdp::probe(&address)?;
+            println!(
+                "{} selected {}. Probe stopped before authentication.",
+                address, security
+            );
+        }
         Some("doctor") => {
             if args.next().is_some() {
                 return Err("doctor takes no arguments".to_owned());

@@ -1,0 +1,109 @@
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+const PROTOCOL_RDP: u32 = 0;
+const PROTOCOL_SSL: u32 = 1;
+const PROTOCOL_HYBRID: u32 = 2;
+const PROTOCOL_HYBRID_EX: u32 = 8;
+
+pub fn probe(address: &str) -> Result<&'static str, String> {
+    let addresses = address
+        .to_socket_addrs()
+        .map_err(|err| format!("resolve {}: {}", address, err))?;
+    let mut last_error = None;
+    for addr in addresses {
+        match TcpStream::connect_timeout(&addr, TIMEOUT) {
+            Ok(mut stream) => {
+                stream
+                    .set_read_timeout(Some(TIMEOUT))
+                    .and_then(|_| stream.set_write_timeout(Some(TIMEOUT)))
+                    .map_err(|err| format!("set socket timeouts: {}", err))?;
+                return negotiate(&mut stream)
+                    .map_err(|err| format!("RDP negotiation with {}: {}", address, err));
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+    match last_error {
+        Some(err) => Err(format!("connect to {}: {}", address, err)),
+        None => Err(format!("no IP address found for {}", address)),
+    }
+}
+
+fn negotiate(stream: &mut TcpStream) -> Result<&'static str, String> {
+    // [MS-RDPBCGR] 2.2.1.1: TPKT, X.224 Connection Request, RDP_NEG_REQ.
+    let protocols = PROTOCOL_SSL | PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX;
+    let mut request = [
+        3, 0, 0, 19, // TPKT header
+        14, 0xe0, 0, 0, 0, 0, 0, // X.224 Class 0 Connection Request
+        1, 0, 8, 0, 0, 0, 0, 0, // RDP_NEG_REQ
+    ];
+    request[15..].copy_from_slice(&protocols.to_le_bytes());
+    stream
+        .write_all(&request)
+        .map_err(|err| format!("send X.224 Connection Request: {}", err))?;
+
+    // [MS-RDPBCGR] 2.2.1.2: the confirm has only one optional 8-byte structure.
+    let mut header = [0; 4];
+    stream
+        .read_exact(&mut header)
+        .map_err(|err| format!("read TPKT header: {}", err))?;
+    let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+    if header[0] != 3 || !matches!(length, 11 | 19) {
+        return Err("invalid TPKT header for X.224 Connection Confirm".to_owned());
+    }
+
+    let mut confirm = [0; 15];
+    let confirm = &mut confirm[..length - header.len()];
+    stream
+        .read_exact(confirm)
+        .map_err(|err| format!("read X.224 Connection Confirm: {}", err))?;
+    if usize::from(confirm[0]) != confirm.len() - 1 || confirm[1] != 0xd0 {
+        return Err("invalid X.224 Connection Confirm".to_owned());
+    }
+    let negotiation = &confirm[7..];
+    if negotiation.is_empty() {
+        return Ok("Standard RDP Security");
+    }
+    if negotiation[2..4] != [8, 0] {
+        return Err("invalid RDP negotiation packet length".to_owned());
+    }
+
+    let protocol = u32::from_le_bytes([
+        negotiation[4],
+        negotiation[5],
+        negotiation[6],
+        negotiation[7],
+    ]);
+    match negotiation[0] {
+        2 => match protocol {
+            PROTOCOL_RDP => Ok("Standard RDP Security"),
+            PROTOCOL_SSL => Ok("TLS"),
+            PROTOCOL_HYBRID => Ok("CredSSP (NLA)"),
+            PROTOCOL_HYBRID_EX => Ok("CredSSP (NLA) with Early User Authorization"),
+            _ => Err(format!(
+                "server selected an unrequested security protocol ({:#x})",
+                protocol
+            )),
+        },
+        3 => {
+            let reason = match protocol {
+                1 => "TLS or CredSSP required",
+                2 => "server allows only Standard RDP Security",
+                3 => "server certificate unavailable",
+                4 => "inconsistent security flags",
+                5 => "CredSSP required",
+                6 => "TLS client certificate required",
+                7 => "Microsoft Entra authentication required",
+                _ => "unknown reason",
+            };
+            Err(format!(
+                "server rejected negotiation ({:#x}): {}",
+                protocol, reason
+            ))
+        }
+        _ => Err("invalid RDP negotiation packet type".to_owned()),
+    }
+}
