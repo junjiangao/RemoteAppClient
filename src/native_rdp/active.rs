@@ -1,5 +1,8 @@
 use super::invalid;
-use super::{mcs::Joined, rail};
+use super::{
+    mcs::{Incoming, Joined},
+    rail,
+};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
 
@@ -46,7 +49,16 @@ pub fn activate(
     let mut cooperated = false;
     let mut granted = false;
     for _ in 0..32 {
-        let (channel, packet) = joined.receive_data(stream)?;
+        let (channel, packet) = match joined.receive_data(stream)? {
+            Incoming::Channel(channel, packet) => (channel, packet),
+            Incoming::FastPath(update) if requires_rail => {
+                rail.fast_path(&update)?;
+                continue;
+            }
+            Incoming::FastPath(_) => {
+                return Err(invalid("unexpected fast-path update during activation"))
+            }
+        };
         if Some(channel) == joined.rail_channel {
             rail.push_chunk(&packet)?;
             continue;
@@ -221,6 +233,9 @@ fn confirm_active(share: u32, (bpp, width, height): (u16, u16, u16), rail: bool)
     let mut general = [0; 20];
     general[0] = 4; // OSMAJORTYPE_UNIX
     general[5] = 2; // TS_CAPS_PROTOCOLVERSION
+    if rail {
+        general[10] = 1; // FASTPATH_OUTPUT_SUPPORTED
+    }
     add(1, &general);
 
     let mut bitmap = [0; 24];

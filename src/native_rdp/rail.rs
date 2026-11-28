@@ -1,11 +1,16 @@
 use super::invalid;
-use super::{mcs::Joined, DESKTOP_HEIGHT, DESKTOP_WIDTH};
+use super::windows::Windows;
+use super::{
+    mcs::{Incoming, Joined},
+    DESKTOP_HEIGHT, DESKTOP_WIDTH,
+};
 use crate::session::Application;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 
 const EXECUTE: u16 = 1;
 const SYSTEM_PARAMETERS: u16 = 3;
+const SYSTEM_COMMAND: u16 = 4;
 const HANDSHAKE: u16 = 5;
 const CLIENT_STATUS: u16 = 0x0b;
 const HANDSHAKE_EX: u16 = 0x13;
@@ -22,6 +27,7 @@ pub struct Client {
     expected: Option<usize>,
     pending: Vec<u8>,
     messages: VecDeque<(u16, Vec<u8>)>,
+    windows: Windows,
 }
 
 impl Client {
@@ -132,6 +138,22 @@ impl Client {
         Ok((result, raw))
     }
 
+    pub fn close_window(
+        &mut self,
+        stream: &mut impl Write,
+        joined: &Joined,
+        channel: u16,
+        id: u32,
+    ) -> io::Result<bool> {
+        if !self.windows.mark_close(id) {
+            return Ok(false);
+        }
+        let mut request = id.to_le_bytes().to_vec();
+        request.extend_from_slice(&0xf060u16.to_le_bytes()); // SC_CLOSE
+        send(stream, joined, channel, SYSTEM_COMMAND, &request)?;
+        Ok(true)
+    }
+
     fn next(
         &mut self,
         stream: &mut impl Read,
@@ -162,16 +184,18 @@ impl Client {
     }
 
     fn receive(&mut self, stream: &mut impl Read, joined: &Joined, channel: u16) -> io::Result<()> {
-        let (received_channel, data) = joined.receive_data(stream)?;
-        if received_channel == channel {
-            self.push_chunk(&data)?;
-        } else if received_channel != joined.global_channel {
-            return Err(invalid(format!(
-                "unexpected MCS channel {}",
-                received_channel
-            )));
+        match joined.receive_data(stream)? {
+            Incoming::Channel(id, data) if id == channel => self.push_chunk(&data),
+            Incoming::Channel(id, data) if id == joined.global_channel => {
+                self.windows.receive(&data)
+            }
+            Incoming::FastPath(update) => self.fast_path(&update),
+            Incoming::Channel(id, _) => Err(invalid(format!("unexpected MCS channel {}", id))),
         }
-        Ok(())
+    }
+
+    pub fn fast_path(&mut self, update: &[u8]) -> io::Result<()> {
+        self.windows.receive_fast_path(update)
     }
 }
 

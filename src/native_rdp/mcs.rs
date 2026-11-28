@@ -11,6 +11,11 @@ pub struct Joined {
     pub rail_channel: Option<u16>,
 }
 
+pub enum Incoming {
+    Channel(u16, Vec<u8>),
+    FastPath(Vec<u8>),
+}
+
 pub fn connect(
     stream: &mut (impl Read + Write),
     security_protocol: u32,
@@ -280,25 +285,63 @@ fn send(stream: &mut impl Write, payload: &[u8]) -> io::Result<()> {
 }
 
 fn receive(stream: &mut impl Read) -> io::Result<Vec<u8>> {
-    let mut header = [0; 7];
+    match receive_frame(stream)? {
+        Frame::Tpkt(data) => Ok(data),
+        Frame::FastPath(_) => Err(invalid("unexpected fast-path data during MCS setup")),
+    }
+}
+
+enum Frame {
+    Tpkt(Vec<u8>),
+    FastPath(Vec<u8>),
+}
+
+fn receive_frame(stream: &mut impl Read) -> io::Result<Frame> {
+    let mut prefix = [0; 2];
     stream
-        .read_exact(&mut header[..4])
-        .map_err(|err| context("read MCS TPKT header", err))?;
-    let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
-    if header[0] != 3 || length < header.len() {
+        .read_exact(&mut prefix)
+        .map_err(|err| context("read RDP packet header", err))?;
+    if prefix[0] != 3 {
+        if prefix[0] & 0xc3 != 0 {
+            return Err(invalid("invalid or encrypted RDP fast-path header"));
+        }
+        let mut length = usize::from(prefix[1] & 0x7f);
+        let header_size = if prefix[1] & 0x80 != 0 {
+            let mut low = [0];
+            stream
+                .read_exact(&mut low)
+                .map_err(|err| context("read RDP fast-path length", err))?;
+            length = (length << 8) | usize::from(low[0]);
+            3
+        } else {
+            2
+        };
+        if length < header_size + 3 {
+            return Err(invalid("invalid RDP fast-path packet length"));
+        }
+        let mut payload = vec![0; length - header_size];
+        stream
+            .read_exact(&mut payload)
+            .map_err(|err| context("read RDP fast-path data", err))?;
+        return Ok(Frame::FastPath(payload));
+    }
+
+    let mut header = [0; 5];
+    stream
+        .read_exact(&mut header)
+        .map_err(|err| context("read MCS TPKT and X.224 header", err))?;
+    let length = usize::from(u16::from_be_bytes([header[0], header[1]]));
+    if prefix[1] != 0 || length < 7 {
         return Err(invalid("invalid MCS TPKT header"));
     }
-    stream
-        .read_exact(&mut header[4..])
-        .map_err(|err| context("read MCS X.224 header", err))?;
-    if header[4..] != [2, 0xf0, 0x80] {
+    if header[2..] != [2, 0xf0, 0x80] {
         return Err(invalid("invalid MCS X.224 Data TPDU"));
     }
-    let mut payload = vec![0; length - header.len()];
+    let mut payload = vec![0; length - 7];
     stream
         .read_exact(&mut payload)
         .map_err(|err| context("read MCS data", err))?;
-    Ok(payload)
+    Ok(Frame::Tpkt(payload))
 }
 
 impl Joined {
@@ -320,17 +363,19 @@ impl Joined {
     }
 
     pub fn receive_global(&self, stream: &mut impl Read) -> io::Result<Vec<u8>> {
-        let (channel, payload) = self.receive_data(stream)?;
-        if channel != self.global_channel {
-            return Err(invalid(
+        match self.receive_data(stream)? {
+            Incoming::Channel(channel, payload) if channel == self.global_channel => Ok(payload),
+            _ => Err(invalid(
                 "expected an MCS Send Data Indication on the global channel",
-            ));
+            )),
         }
-        Ok(payload)
     }
 
-    pub fn receive_data(&self, stream: &mut impl Read) -> io::Result<(u16, Vec<u8>)> {
-        let message = receive(stream)?;
+    pub fn receive_data(&self, stream: &mut impl Read) -> io::Result<Incoming> {
+        let message = match receive_frame(stream)? {
+            Frame::Tpkt(message) => message,
+            Frame::FastPath(update) => return Ok(Incoming::FastPath(update)),
+        };
         let mut remaining = message.as_slice();
         let header = take(&mut remaining, 6)?;
         if header[0] != 0x68 || header[5] & 0x30 != 0x30 {
@@ -340,7 +385,7 @@ impl Joined {
         if remaining.len() != length {
             return Err(invalid("invalid MCS Send Data Indication length"));
         }
-        Ok((
+        Ok(Incoming::Channel(
             u16::from_be_bytes([header[3], header[4]]),
             remaining.to_vec(),
         ))

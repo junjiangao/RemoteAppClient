@@ -21,21 +21,23 @@ remoteapp-client probe rds.example.net --active --launch calc --launch notepad -
 | `--active` | 在允许 TLS 登录、直接返回 `STATUS_VALID_CLIENT` 的服务器上完成基础能力交换和会话激活。该测试以空凭据交换客户端设置。 |
 | `--launch APP` | 配合 `--active` 测试 RAIL 应用启动请求。可重复指定应用，`--args` 绑定前一个应用。输出每个请求的服务端返回码。 |
 | `--keep-alive` | 保持测试连接和应用启动队列。后续命令可用相同地址和 CA 配置，向已有连接提交单个或多个应用。服务端返回码由持有连接的进程输出。 |
-| `--ca-file FILE` | 为 `--tls`、`--mcs` 或 `--active` 使用指定的 PEM CA 证书文件。默认使用系统 CA。 |
+| `--close-window ID` | 向已有自研会话提交单窗口关闭请求。使用会话日志中 `RAIL window … created` 的 ID，接受十进制或 `0x` 十六进制。 |
+| `--ca-file FILE` | 为 TLS 连接使用指定的 PEM CA 证书文件。默认使用系统 CA。提交关闭请求时使用与会话相同的 CA 配置。 |
 | `--connect-timeout SECONDS` | 每次建立连接的总时限，覆盖 DNS、TCP、TLS 和所选协议阶段，默认 10 秒。 |
 | `--response-timeout SECONDS` | 每个 RAIL 启动请求从发送到收到回执的总时限，默认 10 秒。 |
-| `--retries COUNT` | 建立连接时遇到暂时性传输故障的额外重试次数，默认 2 次。 |
+| `--retries COUNT` | 建立连接时遇到暂时性传输故障的额外重试次数，默认 2 次，可设为 0–5。退避从 250 毫秒起逐次翻倍，最多 2 秒。 |
 
 以下两个命令可在不同终端执行。第一个进程保持连接，第二个向同一会话提交请求。
 
 ```sh
 remoteapp-client probe rds.example.net --active --keep-alive --launch calc
 remoteapp-client probe rds.example.net --active --keep-alive --launch notepad --args 'C:\Notes.txt'
+remoteapp-client probe rds.example.net --close-window 0x32
 ```
 
 安全协议拒绝、证书校验失败和无效报文会立即结束。RAIL 请求发出后发生连接故障或回执超时，日志标记该请求为 `outcome unknown`，未发送的队列请求为 `not sent`。这条连接随后结束，避免再次发送可能已经在服务端执行的启动请求。共享测试连接启用 TCP keepalive 来检测无响应的对端。
 
-测试模式可验证服务端的启动回执。开发分支仍需实现 CredSSP、RDS 许可证申请、显示与输入和 RAIL 窗口管理。FreeRDP 用于参考和互操作对照。当前开发分支的桌面和应用命令沿用下面的发布版后端。
+测试模式可验证服务端的启动回执，以及慢路径或快速路径 Orders Update 中的 RAIL 窗口创建和删除事件。关闭确认以服务端的删除事件为准。开发分支仍需实现 CredSSP、RDS 许可证申请、图形渲染、输入和本地窗口映射。FreeRDP 用于参考和互操作对照。当前开发分支的桌面和应用命令沿用下面的发布版后端。
 
 ## 安装
 

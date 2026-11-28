@@ -25,10 +25,16 @@ extern "C" {
 }
 
 pub const QUEUE_ENV: &str = "REMOTEAPP_LAUNCH_QUEUE";
+const CLOSE_WINDOW: &str = "\tclose-window";
 
 pub enum SessionAccess {
     Leader(Owner),
     Submitted,
+}
+
+pub enum NativeRequest {
+    Launch(Application),
+    CloseWindow(u32),
 }
 
 pub struct Owner {
@@ -57,7 +63,7 @@ impl Owner {
         self.gate.take();
     }
 
-    fn read_batch(&self, number: u64) -> Result<Option<Vec<Application>>, String> {
+    fn read_batch(&self, number: u64) -> Result<Option<Vec<NativeRequest>>, String> {
         let path = self.slot.join("queue").join(number.to_string());
         let data = match fs::read_to_string(&path) {
             Ok(data) => data,
@@ -71,18 +77,23 @@ impl Owner {
         let mut lines = data.split('\n');
         while let Some(program) = lines.next() {
             let arguments = lines.next().ok_or("incomplete RemoteApp launch request")?;
+            if program == CLOSE_WINDOW {
+                let id = arguments.parse().map_err(|_| "invalid queued window ID")?;
+                apps.push(NativeRequest::CloseWindow(id));
+                continue;
+            }
             let app = Application {
                 program: program.to_owned(),
                 arguments: Some(arguments.to_owned()).filter(|value| !value.is_empty()),
                 name: None,
             };
             validate(&app)?;
-            apps.push(app);
+            apps.push(NativeRequest::Launch(app));
         }
         Ok(Some(apps))
     }
 
-    pub fn read_current_batch(&self) -> Result<Option<Vec<Application>>, String> {
+    pub fn read_current_batch(&self) -> Result<Option<Vec<NativeRequest>>, String> {
         let (number, index) = self
             .native_position
             .ok_or("missing native queue position")?;
@@ -124,9 +135,16 @@ impl Owner {
     }
 
     fn report_unsent(&mut self) -> Result<(), String> {
-        while let Some(apps) = self.read_current_batch()? {
-            for app in apps {
-                eprintln!("RAIL {} not sent (session ended)", app.program);
+        while let Some(requests) = self.read_current_batch()? {
+            for request in requests {
+                match request {
+                    NativeRequest::Launch(app) => {
+                        eprintln!("RAIL {} not sent (session ended)", app.program)
+                    }
+                    NativeRequest::CloseWindow(id) => {
+                        eprintln!("RAIL window {:#x} close not sent (session ended)", id)
+                    }
+                }
             }
             self.advance_batch()?;
         }
@@ -169,11 +187,7 @@ pub fn open_native(
     launches: &[Application],
 ) -> Result<SessionAccess, String> {
     let (first, extra) = launches.split_first().ok_or("missing RemoteApp program")?;
-    let trust_path = ca_file
-        .map(fs::canonicalize)
-        .transpose()
-        .map_err(local_error)?;
-    let identity = format!("native-rdp-tls\n{}\n{:?}", endpoint.address(), trust_path).into_bytes();
+    let identity = native_identity(endpoint, ca_file)?;
     let mut access = open_requests(identity, "strict", true, first, extra)?;
     if let SessionAccess::Leader(owner) = &mut access {
         owner.native_position = Some((0, 0));
@@ -181,6 +195,42 @@ pub fn open_native(
         owner.started();
     }
     Ok(access)
+}
+
+pub fn close_native_window(
+    endpoint: &Endpoint,
+    ca_file: Option<&Path>,
+    window_id: u32,
+) -> Result<(), String> {
+    let identity = native_identity(endpoint, ca_file)?;
+    let slot = runtime_slot(&identity).map_err(local_error)?;
+    let _gate = take_gate(&slot).map_err(local_error)?;
+    let lease = lock_file(&slot.join("lease")).map_err(local_error)?;
+    if lock(&lease, true).map_err(local_error)? {
+        return Err(
+            "no active native RemoteApp session for this endpoint and CA configuration".to_owned(),
+        );
+    }
+    if fs::read(slot.join("identity")).map_err(local_error)? != identity {
+        return Err("the session key is already used by a different connection".to_owned());
+    }
+    publish_batch(&slot.join("queue"), |file| {
+        writeln!(file, "{}\n{}", CLOSE_WINDOW, window_id)
+    })
+    .map_err(local_error)
+}
+
+fn native_identity(endpoint: &Endpoint, ca_file: Option<&Path>) -> Result<Vec<u8>, String> {
+    let trust_path = ca_file
+        .map(fs::canonicalize)
+        .transpose()
+        .map_err(local_error)?;
+    Ok(format!(
+        "native-rdp-tls-v2\n{}\n{:?}",
+        endpoint.address(),
+        trust_path
+    )
+    .into_bytes())
 }
 
 fn open_requests(
@@ -342,6 +392,16 @@ fn remove_stale_queue(queue: &Path) -> io::Result<()> {
 }
 
 fn enqueue<'a>(queue: &Path, apps: impl Iterator<Item = &'a Application>) -> io::Result<()> {
+    publish_batch(queue, |file| {
+        for app in apps {
+            writeln!(file, "{}", app.program)?;
+            writeln!(file, "{}", app.arguments.as_deref().unwrap_or(""))?;
+        }
+        Ok(())
+    })
+}
+
+fn publish_batch(queue: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     // The gate serializes submissions. The next number follows the last published batch.
     let mut next = 0;
     for entry in fs::read_dir(queue)? {
@@ -365,10 +425,7 @@ fn enqueue<'a>(queue: &Path, apps: impl Iterator<Item = &'a Application>) -> io:
         .truncate(true)
         .mode(0o600)
         .open(&pending)?;
-    for app in apps {
-        writeln!(file, "{}", app.program)?;
-        writeln!(file, "{}", app.arguments.as_deref().unwrap_or(""))?;
-    }
+    write(&mut file)?;
     drop(file);
     fs::rename(&pending, queue.join(next.to_string()))
 }

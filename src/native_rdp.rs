@@ -3,9 +3,10 @@ mod mcs;
 mod rail;
 mod tls;
 mod transport;
+mod windows;
 
 use crate::session::{Application, Endpoint};
-use crate::shared::{self, Owner};
+use crate::shared::{self, NativeRequest, Owner};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::thread;
@@ -222,11 +223,23 @@ fn hold_rail(
     timeout: Duration,
 ) -> Result<(), String> {
     loop {
-        if let Some(apps) = owner.read_current_batch()? {
-            for app in &apps {
+        if let Some(requests) = owner.read_current_batch()? {
+            for request in requests {
                 // Advance first so any request that might reach the peer is never replayed.
                 owner.advance_app();
-                execute(stream, rail, joined, channel, app, timeout)?;
+                match request {
+                    NativeRequest::Launch(app) => {
+                        execute(stream, rail, joined, channel, &app, timeout)?;
+                    }
+                    NativeRequest::CloseWindow(id) => {
+                        stream.set_deadline(Deadline::after(timeout));
+                        match rail.close_window(stream, joined, channel, id) {
+                            Ok(true) => println!("RAIL window {:#x} close requested", id),
+                            Ok(false) => eprintln!("RAIL window {:#x} close not sent (unknown window or already requested)", id),
+                            Err(error) => return Err(format!("RAIL window {:#x} close outcome unknown: {}", id, error)),
+                        }
+                    }
+                }
             }
             owner.advance_batch()?;
         } else if stream

@@ -20,6 +20,7 @@ Usage:
   remoteapp-client open FILE.rdp [FILE.rdp ...] [OPTIONS]
   remoteapp-client probe HOST[:PORT] [--tls | --mcs | --active] [--ca-file FILE]
   remoteapp-client probe HOST[:PORT] --active --launch APP [--args ARGS] ... [--keep-alive]
+  remoteapp-client probe HOST[:PORT] --close-window ID [--ca-file FILE]
   remoteapp-client doctor
 
 Options:
@@ -115,6 +116,7 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
     let mut depth = ProbeDepth::Negotiation;
     let mut ca_file = None;
     let mut launches = Vec::<Application>::new();
+    let mut close_window = None;
     let mut keep_alive = false;
     let mut timing = native_rdp::Timing::default();
     while let Some(option) = args.next() {
@@ -143,6 +145,21 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
                 )?);
             }
             Some("--retries") => timing.retries = probe_number(&mut args, "--retries", 0, 5)? as u8,
+            Some("--close-window") if close_window.is_none() => {
+                let id = args
+                    .next()
+                    .and_then(|value| value.into_string().ok())
+                    .ok_or("--close-window requires a window ID")?;
+                close_window = Some(
+                    match id.strip_prefix("0x").or_else(|| id.strip_prefix("0X")) {
+                        Some(hex) => u32::from_str_radix(hex, 16),
+                        None => id.parse(),
+                    }
+                    .ok()
+                    .filter(|id| *id != 0)
+                    .ok_or("--close-window expects a nonzero decimal or hex window ID")?,
+                );
+            }
             Some("--ca-file") if ca_file.is_none() => {
                 ca_file = Some(args.next().ok_or("--ca-file requires a PEM file")?);
             }
@@ -174,6 +191,18 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             _ => return Err(format!("unexpected probe option {:?}", option)),
         }
     }
+    let ca_file = ca_file.as_ref().map(Path::new);
+    if let Some(id) = close_window {
+        if depth != ProbeDepth::Negotiation || !launches.is_empty() || keep_alive {
+            return Err(
+                "--close-window requires an existing native session and cannot start one"
+                    .to_owned(),
+            );
+        }
+        shared::close_native_window(&endpoint, ca_file, id)?;
+        println!("Submitted a close request for RAIL window {:#x}.", id);
+        return Ok(0);
+    }
     if ca_file.is_some() && depth == ProbeDepth::Negotiation {
         return Err("--ca-file requires --tls, --mcs, or --active".to_owned());
     }
@@ -183,7 +212,6 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
     if keep_alive && launches.is_empty() {
         return Err("--keep-alive requires at least one --launch".to_owned());
     }
-    let ca_file = ca_file.as_ref().map(Path::new);
     if keep_alive {
         let mut owner = match shared::open_native(&endpoint, ca_file, &launches)? {
             shared::SessionAccess::Submitted => {
