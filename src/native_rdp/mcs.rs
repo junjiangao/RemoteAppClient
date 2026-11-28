@@ -1,5 +1,6 @@
+use super::{context, invalid};
 use super::{DESKTOP_HEIGHT, DESKTOP_WIDTH};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 
 const BASE_CHANNEL: u16 = 1001;
 const T124_OID: [u8; 7] = [0, 5, 0, 0x14, 0x7c, 0, 1];
@@ -14,7 +15,7 @@ pub fn connect(
     stream: &mut (impl Read + Write),
     security_protocol: u32,
     rail: bool,
-) -> Result<Joined, String> {
+) -> io::Result<Joined> {
     send(stream, &connect_initial(security_protocol, rail))?;
     let (global_channel, rail_channel) = read_connect_response(&receive(stream)?, rail)?;
 
@@ -23,24 +24,24 @@ pub fn connect(
     send(stream, &[0x28])?;
     let attach = receive(stream)?;
     if attach.len() != 4 || attach[..2] != [0x2e, 0] {
-        return Err("MCS Attach User Confirm did not assign a user ID".to_owned());
+        return Err(invalid("MCS Attach User Confirm did not assign a user ID"));
     }
     let initiator = [attach[2], attach[3]];
     let user_id = u16::from_be_bytes(initiator)
         .checked_add(BASE_CHANNEL)
-        .ok_or("invalid MCS user ID")?;
+        .ok_or_else(|| invalid("invalid MCS user ID"))?;
     if user_id == global_channel || rail_channel == Some(user_id) {
-        return Err("MCS assigned duplicate channel IDs".to_owned());
+        return Err(invalid("MCS assigned duplicate channel IDs"));
     }
     for channel in [user_id, global_channel].into_iter().chain(rail_channel) {
         let [high, low] = channel.to_be_bytes();
         send(stream, &[0x38, initiator[0], initiator[1], high, low])?;
         let expected = [0x3e, 0, initiator[0], initiator[1], high, low, high, low];
         if receive(stream)? != expected {
-            return Err(format!(
+            return Err(invalid(format!(
                 "MCS Channel Join Confirm did not confirm channel {}",
                 channel
-            ));
+            )));
         }
     }
     Ok(Joined {
@@ -116,37 +117,39 @@ fn connect_initial(security_protocol: u32, rail: bool) -> Vec<u8> {
     message
 }
 
-fn read_connect_response(message: &[u8], rail: bool) -> Result<(u16, Option<u16>), String> {
+fn read_connect_response(message: &[u8], rail: bool) -> io::Result<(u16, Option<u16>)> {
     let mut message = message;
     let mut body = take_ber(&mut message, &[0x7f, 0x66])?;
     if !message.is_empty() {
-        return Err("trailing bytes after MCS Connect Response".to_owned());
+        return Err(invalid("trailing bytes after MCS Connect Response"));
     }
     let result = take_ber(&mut body, &[0x0a])?;
     if result != [0] {
-        return Err(format!("MCS Connect Response result {:?}", result));
+        return Err(invalid(format!("MCS Connect Response result {:?}", result)));
     }
     take_ber(&mut body, &[2])?; // calledConnectId
     take_ber(&mut body, &[0x30])?; // domain parameters
     let mut gcc = take_ber(&mut body, &[4])?;
     if !body.is_empty() || take(&mut gcc, T124_OID.len())? != T124_OID {
-        return Err("invalid GCC response object identifier or length".to_owned());
+        return Err(invalid("invalid GCC response object identifier or length"));
     }
     // The server's ConnectData::connectPDU length is ignored per MS-RDPBCGR 3.2.5.3.3.
     per_length(&mut gcc)?;
     if take(&mut gcc, 1)? != [0x14] {
-        return Err("expected GCC Conference Create Response".to_owned());
+        return Err(invalid("expected GCC Conference Create Response"));
     }
     take(&mut gcc, 2)?; // node ID
     let tag_size = per_length(&mut gcc)?;
     take(&mut gcc, tag_size)?;
     if take(&mut gcc, 4)? != [0, 1, 0xc0, 0] || take(&mut gcc, 4)? != b"McDn" {
-        return Err("GCC response rejected the conference or omitted server data".to_owned());
+        return Err(invalid(
+            "GCC response rejected the conference or omitted server data",
+        ));
     }
     let blocks_len = per_length(&mut gcc)?;
     let mut blocks = take(&mut gcc, blocks_len)?;
     if !gcc.is_empty() {
-        return Err("trailing bytes after GCC response".to_owned());
+        return Err(invalid("trailing bytes after GCC response"));
     }
     let mut global_channel = None;
     let mut rail_channel = None;
@@ -157,7 +160,7 @@ fn read_connect_response(message: &[u8], rail: bool) -> Result<(u16, Option<u16>
         let kind = u16::from_le_bytes([header[0], header[1]]);
         let length = usize::from(u16::from_le_bytes([header[2], header[3]]))
             .checked_sub(4)
-            .ok_or("invalid GCC server block length")?;
+            .ok_or_else(|| invalid("invalid GCC server block length"))?;
         let data = take(&mut blocks, length)?;
         match kind {
             0x0c01 if !has_core && data.len() >= 4 => has_core = true,
@@ -165,30 +168,37 @@ fn read_connect_response(message: &[u8], rail: bool) -> Result<(u16, Option<u16>
             0x0c03 if global_channel.is_none() => {
                 let expected = if rail { 8 } else { 4 };
                 if data.len() != expected || data[2..4] != [u8::from(rail), 0] {
-                    return Err("GCC response did not assign the requested channels".to_owned());
+                    return Err(invalid(
+                        "GCC response did not assign the requested channels",
+                    ));
                 }
                 let global = u16::from_le_bytes([data[0], data[1]]);
                 global_channel = Some(global);
                 if rail {
                     let channel = u16::from_le_bytes([data[4], data[5]]);
                     if channel < BASE_CHANNEL || channel == global {
-                        return Err("GCC assigned an invalid RAIL channel ID".to_owned());
+                        return Err(invalid("GCC assigned an invalid RAIL channel ID"));
                     }
                     rail_channel = Some(channel);
                 }
             }
             0x0c01..=0x0c03 => {
-                return Err(format!("invalid or duplicate GCC server block {:#x}", kind))
+                return Err(invalid(format!(
+                    "invalid or duplicate GCC server block {:#x}",
+                    kind
+                )))
             }
             _ => {} // Optional blocks for extensions we did not request.
         }
     }
     if !has_core || !has_security {
-        return Err("GCC response omitted its core or TLS security block".to_owned());
+        return Err(invalid(
+            "GCC response omitted its core or TLS security block",
+        ));
     }
     let global = global_channel
         .filter(|id| *id >= BASE_CHANNEL)
-        .ok_or_else(|| "GCC response omitted a valid global channel".to_owned())?;
+        .ok_or_else(|| invalid("GCC response omitted a valid global channel"))?;
     Ok((global, rail_channel))
 }
 
@@ -213,9 +223,9 @@ fn put_ber(output: &mut Vec<u8>, tag: &[u8], data: &[u8]) {
     output.extend_from_slice(data);
 }
 
-fn take_ber<'a>(input: &mut &'a [u8], tag: &[u8]) -> Result<&'a [u8], String> {
+fn take_ber<'a>(input: &mut &'a [u8], tag: &[u8]) -> io::Result<&'a [u8]> {
     if take(input, tag.len())? != tag {
-        return Err(format!("unexpected BER tag, expected {:x?}", tag));
+        return Err(invalid(format!("unexpected BER tag, expected {:x?}", tag)));
     }
     let first = take(input, 1)?[0];
     let length = match first {
@@ -225,7 +235,7 @@ fn take_ber<'a>(input: &mut &'a [u8], tag: &[u8]) -> Result<&'a [u8], String> {
             let length = take(input, 2)?;
             usize::from(u16::from_be_bytes([length[0], length[1]]))
         }
-        _ => return Err("unsupported BER length in MCS packet".to_owned()),
+        _ => return Err(invalid("unsupported BER length in MCS packet")),
     };
     take(input, length)
 }
@@ -238,7 +248,7 @@ fn put_per_length(output: &mut Vec<u8>, size: usize) {
     }
 }
 
-fn per_length(input: &mut &[u8]) -> Result<usize, String> {
+fn per_length(input: &mut &[u8]) -> io::Result<usize> {
     let first = take(input, 1)?[0];
     if first & 0x80 == 0 {
         Ok(usize::from(first))
@@ -248,61 +258,57 @@ fn per_length(input: &mut &[u8]) -> Result<usize, String> {
     }
 }
 
-fn take<'a>(input: &mut &'a [u8], length: usize) -> Result<&'a [u8], String> {
+fn take<'a>(input: &mut &'a [u8], length: usize) -> io::Result<&'a [u8]> {
     if length > input.len() {
-        return Err("truncated MCS or GCC packet".to_owned());
+        return Err(invalid("truncated MCS or GCC packet"));
     }
     let (data, remaining) = input.split_at(length);
     *input = remaining;
     Ok(data)
 }
 
-fn send(stream: &mut impl Write, payload: &[u8]) -> Result<(), String> {
-    let length = u16::try_from(payload.len() + 7).map_err(|_| "MCS packet exceeds TPKT size")?;
+fn send(stream: &mut impl Write, payload: &[u8]) -> io::Result<()> {
+    let length =
+        u16::try_from(payload.len() + 7).map_err(|_| invalid("MCS packet exceeds TPKT size"))?;
     let [high, low] = length.to_be_bytes();
     let mut data = Vec::with_capacity(usize::from(length));
     data.extend_from_slice(&[3, 0, high, low, 2, 0xf0, 0x80]);
     data.extend_from_slice(payload);
     stream
         .write_all(&data)
-        .map_err(|err| format!("send MCS data: {}", err))
+        .map_err(|err| context("send MCS data", err))
 }
 
-fn receive(stream: &mut impl Read) -> Result<Vec<u8>, String> {
+fn receive(stream: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut header = [0; 7];
     stream
         .read_exact(&mut header[..4])
-        .map_err(|err| format!("read MCS TPKT header: {}", err))?;
+        .map_err(|err| context("read MCS TPKT header", err))?;
     let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
     if header[0] != 3 || length < header.len() {
-        return Err("invalid MCS TPKT header".to_owned());
+        return Err(invalid("invalid MCS TPKT header"));
     }
     stream
         .read_exact(&mut header[4..])
-        .map_err(|err| format!("read MCS X.224 header: {}", err))?;
+        .map_err(|err| context("read MCS X.224 header", err))?;
     if header[4..] != [2, 0xf0, 0x80] {
-        return Err("invalid MCS X.224 Data TPDU".to_owned());
+        return Err(invalid("invalid MCS X.224 Data TPDU"));
     }
     let mut payload = vec![0; length - header.len()];
     stream
         .read_exact(&mut payload)
-        .map_err(|err| format!("read MCS data: {}", err))?;
+        .map_err(|err| context("read MCS data", err))?;
     Ok(payload)
 }
 
 impl Joined {
-    pub fn send_global(&self, stream: &mut impl Write, body: &[u8]) -> Result<(), String> {
+    pub fn send_global(&self, stream: &mut impl Write, body: &[u8]) -> io::Result<()> {
         self.send_data(stream, self.global_channel, body)
     }
 
-    pub fn send_data(
-        &self,
-        stream: &mut impl Write,
-        channel: u16,
-        body: &[u8],
-    ) -> Result<(), String> {
+    pub fn send_data(&self, stream: &mut impl Write, channel: u16, body: &[u8]) -> io::Result<()> {
         if body.len() > 0x7fff {
-            return Err("MCS Send Data Request requires segmentation".to_owned());
+            return Err(invalid("MCS Send Data Request requires segmentation"));
         }
         let mut message = vec![0x64];
         message.extend_from_slice(&(self.user_id - BASE_CHANNEL).to_be_bytes());
@@ -313,24 +319,26 @@ impl Joined {
         send(stream, &message)
     }
 
-    pub fn receive_global(&self, stream: &mut impl Read) -> Result<Vec<u8>, String> {
+    pub fn receive_global(&self, stream: &mut impl Read) -> io::Result<Vec<u8>> {
         let (channel, payload) = self.receive_data(stream)?;
         if channel != self.global_channel {
-            return Err("expected an MCS Send Data Indication on the global channel".to_owned());
+            return Err(invalid(
+                "expected an MCS Send Data Indication on the global channel",
+            ));
         }
         Ok(payload)
     }
 
-    pub fn receive_data(&self, stream: &mut impl Read) -> Result<(u16, Vec<u8>), String> {
+    pub fn receive_data(&self, stream: &mut impl Read) -> io::Result<(u16, Vec<u8>)> {
         let message = receive(stream)?;
         let mut remaining = message.as_slice();
         let header = take(&mut remaining, 6)?;
         if header[0] != 0x68 || header[5] & 0x30 != 0x30 {
-            return Err("expected an unsegmented MCS Send Data Indication".to_owned());
+            return Err(invalid("expected an unsegmented MCS Send Data Indication"));
         }
         let length = per_length(&mut remaining)?;
         if remaining.len() != length {
-            return Err("invalid MCS Send Data Indication length".to_owned());
+            return Err(invalid("invalid MCS Send Data Indication length"));
         }
         Ok((
             u16::from_be_bytes([header[3], header[4]]),

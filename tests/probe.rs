@@ -82,3 +82,45 @@ fn probes_security_negotiation_without_freerdp_or_a_display() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn retries_a_stalled_setup_once_with_a_fresh_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        let writer = thread::spawn(move || {
+            let mut request = [0; 19];
+            first.read_exact(&mut request).unwrap();
+            // Bytes keep arriving, but the whole confirm still exceeds the setup deadline.
+            for byte in [3, 0, 0, 19, 14, 0xd0] {
+                if first.write_all(&[byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(300));
+            }
+        });
+        let (mut second, _) = listener.accept().unwrap();
+        let mut request = [0; 19];
+        second.read_exact(&mut request).unwrap();
+        second
+            .write_all(&[3, 0, 0, 11, 6, 0xd0, 0, 0, 0, 0, 0])
+            .unwrap();
+        writer.join().unwrap();
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_remoteapp-client"))
+        .args([
+            "probe",
+            &address.to_string(),
+            "--connect-timeout",
+            "1",
+            "--retries",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    assert!(stderr.contains("Retry 1/1"), "{}", stderr);
+    server.join().unwrap();
+}

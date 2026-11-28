@@ -1,10 +1,12 @@
+use super::transport::{Deadline, Socket, READABLE, WRITABLE};
 use std::ffi::{CStr, CString};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, TcpStream};
-use std::os::raw::{c_char, c_int, c_long, c_short, c_ulong, c_void};
+use std::net::IpAddr;
+use std::os::raw::{c_char, c_int, c_long, c_ulong, c_void};
 use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
 use std::path::Path;
 use std::ptr::{self, NonNull};
+use std::time::Duration;
 
 const SSL_VERIFY_PEER: c_int = 1;
 const SSL_ERROR_WANT_READ: c_int = 2;
@@ -14,7 +16,6 @@ const SSL_ERROR_ZERO_RETURN: c_int = 6;
 const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55;
 const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
 const TLS1_2_VERSION: c_long = 0x0303;
-const POLLIN: c_short = 1;
 
 // This subset of the OpenSSL ABI is shared by 1.1.1 and 3.x.
 #[repr(C)]
@@ -72,19 +73,9 @@ extern "C" {
     fn X509_VERIFY_PARAM_set1_ip_asc(param: *mut X509VerifyParam, ip: *const c_char) -> c_int;
     fn X509_verify_cert_error_string(error: c_long) -> *const c_char;
     fn ERR_clear_error();
+    fn ERR_peek_error() -> c_ulong;
     fn ERR_get_error() -> c_ulong;
     fn ERR_error_string_n(error: c_ulong, buffer: *mut c_char, length: usize);
-}
-
-#[repr(C)]
-struct PollFd {
-    fd: c_int,
-    events: c_short,
-    revents: c_short,
-}
-
-extern "C" {
-    fn poll(fds: *mut PollFd, count: c_ulong, timeout_ms: c_int) -> c_int;
 }
 
 struct Context(NonNull<SslContext>);
@@ -136,30 +127,26 @@ impl Drop for Context {
 pub struct Stream {
     ssl: NonNull<Ssl>,
     // SSL_set_fd borrows this descriptor. SSL_free must precede its closure.
-    socket: TcpStream,
+    socket: Socket,
 }
 
 impl Stream {
-    pub fn wait_for_input(&self, timeout_ms: c_int) -> io::Result<bool> {
+    pub fn set_deadline(&mut self, deadline: Deadline) {
+        self.socket.deadline = deadline;
+    }
+
+    pub fn wait_for_input(&self, timeout: Duration) -> io::Result<bool> {
         if unsafe { SSL_pending(self.ssl.as_ptr()) } > 0 {
             return Ok(true);
         }
-        let mut descriptor = PollFd {
-            fd: self.socket.as_raw_fd(),
-            events: POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { poll(&mut descriptor, 1, timeout_ms) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
+        match Deadline::after(timeout).poll(self.socket.as_raw_fd(), READABLE) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(false),
+            Err(error) => Err(error),
         }
-        Ok(ready > 0)
     }
 
-    pub fn connect(socket: TcpStream, host: &str, ca_file: Option<&Path>) -> io::Result<Self> {
+    pub fn connect(socket: Socket, host: &str, ca_file: Option<&Path>) -> io::Result<Self> {
         let is_ip = host.parse::<IpAddr>().is_ok();
         let host =
             CString::new(host).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
@@ -195,20 +182,21 @@ impl Stream {
                     return Err(ssl_error("configure TLS server name"));
                 }
             }
-            ERR_clear_error();
-            let result = SSL_connect(ssl);
-            if let Err(error) = stream.io_result(result, "TLS handshake") {
-                let verification = SSL_get_verify_result(ssl);
-                if verification != 0 {
-                    let reason = CStr::from_ptr(X509_verify_cert_error_string(verification))
-                        .to_string_lossy();
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("certificate verify failed ({})", reason),
-                    ));
-                }
-                return Err(error);
-            }
+            let result = stream
+                .transfer("TLS handshake", |ssl| SSL_connect(ssl))
+                .map_err(|error| {
+                    let verification = SSL_get_verify_result(ssl);
+                    if verification != 0 {
+                        let reason = CStr::from_ptr(X509_verify_cert_error_string(verification))
+                            .to_string_lossy();
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("certificate verify failed ({})", reason),
+                        )
+                    } else {
+                        error
+                    }
+                })?;
             if result != 1 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -219,24 +207,39 @@ impl Stream {
         }
     }
 
-    fn io_result(&self, result: c_int, operation: &str) -> io::Result<usize> {
-        if result > 0 {
-            return Ok(result as usize);
-        }
-        let socket_error = io::Error::last_os_error();
-        match unsafe { SSL_get_error(self.ssl.as_ptr(), result) } {
-            SSL_ERROR_ZERO_RETURN => Ok(0),
-            SSL_ERROR_WANT_READ | SSL_ERROR_WANT_WRITE => {
-                Err(io::Error::new(io::ErrorKind::TimedOut, operation))
+    fn transfer(
+        &self,
+        operation: &str,
+        mut call: impl FnMut(*mut Ssl) -> c_int,
+    ) -> io::Result<usize> {
+        let ssl = self.ssl.as_ptr();
+        loop {
+            self.socket.deadline.remaining()?;
+            unsafe { ERR_clear_error() };
+            let result = call(ssl);
+            if result > 0 {
+                return Ok(result as usize);
             }
-            SSL_ERROR_SYSCALL if result == 0 => {
-                Err(io::Error::new(io::ErrorKind::UnexpectedEof, operation))
-            }
-            SSL_ERROR_SYSCALL if socket_error.raw_os_error() != Some(0) => Err(io::Error::new(
-                socket_error.kind(),
-                format!("{}: {}", operation, socket_error),
-            )),
-            _ => Err(ssl_error(operation)),
+            let socket_error = io::Error::last_os_error();
+            let events = match unsafe { SSL_get_error(ssl, result) } {
+                SSL_ERROR_WANT_READ => READABLE,
+                SSL_ERROR_WANT_WRITE => WRITABLE,
+                SSL_ERROR_ZERO_RETURN => return Ok(0),
+                SSL_ERROR_SYSCALL if unsafe { ERR_peek_error() } == 0 => {
+                    if result == 0 {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, operation));
+                    }
+                    if socket_error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(io::Error::new(
+                        socket_error.kind(),
+                        format!("{}: {}", operation, socket_error),
+                    ));
+                }
+                _ => return Err(ssl_error(operation)),
+            };
+            self.socket.deadline.poll(self.socket.as_raw_fd(), events)?;
         }
     }
 }
@@ -247,11 +250,9 @@ impl Read for Stream {
             return Ok(0);
         }
         let length = buffer.len().min(c_int::MAX as usize) as c_int;
-        let result = unsafe {
-            ERR_clear_error();
-            SSL_read(self.ssl.as_ptr(), buffer.as_mut_ptr().cast(), length)
-        };
-        self.io_result(result, "read TLS data")
+        self.transfer("read TLS data", |ssl| unsafe {
+            SSL_read(ssl, buffer.as_mut_ptr().cast(), length)
+        })
     }
 }
 
@@ -261,11 +262,9 @@ impl Write for Stream {
             return Ok(0);
         }
         let length = buffer.len().min(c_int::MAX as usize) as c_int;
-        let result = unsafe {
-            ERR_clear_error();
-            SSL_write(self.ssl.as_ptr(), buffer.as_ptr().cast(), length)
-        };
-        self.io_result(result, "write TLS data")
+        self.transfer("write TLS data", |ssl| unsafe {
+            SSL_write(ssl, buffer.as_ptr().cast(), length)
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {

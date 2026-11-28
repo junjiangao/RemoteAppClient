@@ -22,6 +22,9 @@ remoteapp-client probe rds.example.net --active --launch calc --launch notepad -
 | `--launch APP` | 配合 `--active` 测试 RAIL 应用启动请求。可重复指定应用，`--args` 绑定前一个应用。输出每个请求的服务端返回码。 |
 | `--keep-alive` | 保持测试连接和应用启动队列。后续命令可用相同地址和 CA 配置，向已有连接提交单个或多个应用。服务端返回码由持有连接的进程输出。 |
 | `--ca-file FILE` | 为 `--tls`、`--mcs` 或 `--active` 使用指定的 PEM CA 证书文件。默认使用系统 CA。 |
+| `--connect-timeout SECONDS` | 每次建立连接的总时限，覆盖 DNS、TCP、TLS 和所选协议阶段，默认 10 秒。 |
+| `--response-timeout SECONDS` | 每个 RAIL 启动请求从发送到收到回执的总时限，默认 10 秒。 |
+| `--retries COUNT` | 建立连接时遇到暂时性传输故障的额外重试次数，默认 2 次。 |
 
 以下两个命令可在不同终端执行。第一个进程保持连接，第二个向同一会话提交请求。
 
@@ -29,6 +32,8 @@ remoteapp-client probe rds.example.net --active --launch calc --launch notepad -
 remoteapp-client probe rds.example.net --active --keep-alive --launch calc
 remoteapp-client probe rds.example.net --active --keep-alive --launch notepad --args 'C:\Notes.txt'
 ```
+
+安全协议拒绝、证书校验失败和无效报文会立即结束。RAIL 请求发出后发生连接故障或回执超时，日志标记该请求为 `outcome unknown`，未发送的队列请求为 `not sent`。这条连接随后结束，避免再次发送可能已经在服务端执行的启动请求。共享测试连接启用 TCP keepalive 来检测无响应的对端。
 
 测试模式可验证服务端的启动回执。开发分支仍需实现 CredSSP、RDS 许可证申请、显示与输入和 RAIL 窗口管理。FreeRDP 用于参考和互操作对照。当前开发分支的桌面和应用命令沿用下面的发布版后端。
 

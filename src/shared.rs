@@ -35,6 +35,7 @@ pub struct Owner {
     slot: PathBuf,
     lease: File,
     gate: Option<File>,
+    native_position: Option<(u64, usize)>,
 }
 
 impl Owner {
@@ -56,7 +57,7 @@ impl Owner {
         self.gate.take();
     }
 
-    pub fn read_batch(&self, number: u64) -> Result<Option<Vec<Application>>, String> {
+    fn read_batch(&self, number: u64) -> Result<Option<Vec<Application>>, String> {
         let path = self.slot.join("queue").join(number.to_string());
         let data = match fs::read_to_string(&path) {
             Ok(data) => data,
@@ -81,13 +82,55 @@ impl Owner {
         Ok(Some(apps))
     }
 
+    pub fn read_current_batch(&self) -> Result<Option<Vec<Application>>, String> {
+        let (number, index) = self
+            .native_position
+            .ok_or("missing native queue position")?;
+        Ok(self
+            .read_batch(number)?
+            .map(|apps| apps.into_iter().skip(index).collect()))
+    }
+
+    pub fn advance_app(&mut self) {
+        if let Some((_, index)) = &mut self.native_position {
+            *index += 1;
+        }
+    }
+
+    pub fn advance_batch(&mut self) -> Result<(), String> {
+        let (number, index) = self
+            .native_position
+            .as_mut()
+            .ok_or("missing native queue position")?;
+        *number = number
+            .checked_add(1)
+            .ok_or("RemoteApp launch batch number overflow")?;
+        *index = 0;
+        Ok(())
+    }
+
     pub fn finished(mut self) {
         let gate = self.gate.take().or_else(|| take_gate(&self.slot).ok());
         if gate.is_some() {
+            if self.native_position.is_some() {
+                if let Err(error) = self.report_unsent() {
+                    eprintln!("could not report unsent RAIL launches: {}", error);
+                }
+            }
             self.clear();
         }
         drop(self);
         drop(gate);
+    }
+
+    fn report_unsent(&mut self) -> Result<(), String> {
+        while let Some(apps) = self.read_current_batch()? {
+            for app in apps {
+                eprintln!("RAIL {} not sent (session ended)", app.program);
+            }
+            self.advance_batch()?;
+        }
+        Ok(())
     }
 
     fn clear(&self) {
@@ -131,7 +174,13 @@ pub fn open_native(
         .transpose()
         .map_err(local_error)?;
     let identity = format!("native-rdp-tls\n{}\n{:?}", endpoint.address(), trust_path).into_bytes();
-    open_requests(identity, "strict", true, first, extra)
+    let mut access = open_requests(identity, "strict", true, first, extra)?;
+    if let SessionAccess::Leader(owner) = &mut access {
+        owner.native_position = Some((0, 0));
+        // The queue can receive submissions while the session connects or retries.
+        owner.started();
+    }
+    Ok(access)
 }
 
 fn open_requests(
@@ -161,6 +210,7 @@ fn open_requests(
             slot,
             gate: Some(gate),
             lease,
+            native_position: None,
         }))
     } else {
         if fs::read(slot.join("identity")).map_err(local_error)? != identity {
@@ -181,7 +231,7 @@ fn local_error(err: io::Error) -> String {
     format!("could not access the shared RemoteApp session: {}", err)
 }
 
-fn validate(app: &Application) -> Result<(), String> {
+pub fn validate(app: &Application) -> Result<(), String> {
     if app.program.trim().is_empty() || app.program == "||" {
         return Err("expected a nonempty RemoteApp program".to_owned());
     }

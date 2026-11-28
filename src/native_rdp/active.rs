@@ -1,5 +1,6 @@
+use super::invalid;
 use super::{mcs::Joined, rail};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::IpAddr;
 
 const SERVER_CHANNEL: u16 = 1002;
@@ -12,20 +13,20 @@ pub fn activate(
     joined: &Joined,
     local_ip: IpAddr,
     rail: &mut rail::Client,
-) -> Result<u32, String> {
+) -> io::Result<u32> {
     let requires_rail = joined.rail_channel.is_some();
     joined.send_global(stream, &client_info(local_ip, requires_rail))?;
     check_license(&joined.receive_global(stream)?)?;
     let demand = joined.receive_global(stream)?;
     let (kind, source, demand) = share_control(&demand)?;
     if kind != DEMAND_ACTIVE || demand.len() < 12 {
-        return Err("expected RDP Demand Active".to_owned());
+        return Err(invalid("expected RDP Demand Active"));
     }
     let share_id = u32::from_le_bytes([demand[0], demand[1], demand[2], demand[3]]);
     let source_size = usize::from(u16::from_le_bytes([demand[4], demand[5]]));
     let set_size = usize::from(u16::from_le_bytes([demand[6], demand[7]]));
     if demand.len() != 12 + source_size + set_size || set_size < 4 {
-        return Err("invalid Demand Active capability block length".to_owned());
+        return Err(invalid("invalid Demand Active capability block length"));
     }
     let caps = &demand[8 + source_size..8 + source_size + set_size];
     let bitmap = bitmap_settings(caps, requires_rail)?;
@@ -51,17 +52,19 @@ pub fn activate(
             continue;
         }
         if channel != joined.global_channel {
-            return Err(format!(
+            return Err(invalid(format!(
                 "unexpected MCS channel {} during activation",
                 channel
-            ));
+            )));
         }
         let (kind, _, data) = share_control(&packet)?;
         if kind != DATA_PDU || data.len() < 12 || data[..4] != share_id.to_le_bytes() {
-            return Err("unexpected share data during RDP finalization".to_owned());
+            return Err(invalid("unexpected share data during RDP finalization"));
         }
         if data[9] != 0 {
-            return Err("unexpected compressed share data during RDP finalization".to_owned());
+            return Err(invalid(
+                "unexpected compressed share data during RDP finalization",
+            ));
         }
         let body = &data[12..];
         match data[8] {
@@ -71,13 +74,13 @@ pub fn activate(
             40 if body.len() >= 8 && synchronized && cooperated && granted => return Ok(share_id),
             47 if body.len() >= 4 => {
                 let code = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-                return Err(format!("server reported RDP error {:#x}", code));
+                return Err(invalid(format!("server reported RDP error {:#x}", code)));
             }
-            20 | 31 | 40 => return Err("invalid RDP finalization sequence or PDU".to_owned()),
+            20 | 31 | 40 => return Err(invalid("invalid RDP finalization sequence or PDU")),
             _ => {} // e.g. optional Set Keyboard Indicators
         }
     }
-    Err("server did not finish RDP activation".to_owned())
+    Err(invalid("server did not finish RDP activation"))
 }
 
 fn client_info(local_ip: IpAddr, rail: bool) -> Vec<u8> {
@@ -106,29 +109,31 @@ fn client_info(local_ip: IpAddr, rail: bool) -> Vec<u8> {
     info
 }
 
-fn check_license(packet: &[u8]) -> Result<(), String> {
+fn check_license(packet: &[u8]) -> io::Result<()> {
     if packet.len() < 8 || packet[0] & 0x80 == 0 {
-        return Err("expected RDP licensing response".to_owned());
+        return Err(invalid("expected RDP licensing response"));
     }
     if packet[4] != 0xff {
-        return Err(
-            "server requires an RDP licensing exchange beyond STATUS_VALID_CLIENT".to_owned(),
-        );
+        return Err(invalid(
+            "server requires an RDP licensing exchange beyond STATUS_VALID_CLIENT",
+        ));
     }
     if packet.len() < 20
         || usize::from(u16::from_le_bytes([packet[6], packet[7]])) != packet.len() - 4
         || packet[8..16] != [7, 0, 0, 0, 2, 0, 0, 0]
     {
-        return Err("server licensing response did not confirm STATUS_VALID_CLIENT".to_owned());
+        return Err(invalid(
+            "server licensing response did not confirm STATUS_VALID_CLIENT",
+        ));
     }
     let blob_size = usize::from(u16::from_le_bytes([packet[18], packet[19]]));
     if blob_size != packet.len() - 20 {
-        return Err("invalid RDP licensing error blob length".to_owned());
+        return Err(invalid("invalid RDP licensing error blob length"));
     }
     Ok(())
 }
 
-fn bitmap_settings(mut caps: &[u8], requires_rail: bool) -> Result<(u16, u16, u16), String> {
+fn bitmap_settings(mut caps: &[u8], requires_rail: bool) -> io::Result<(u16, u16, u16)> {
     let count = usize::from(u16::from_le_bytes([caps[0], caps[1]]));
     caps = &caps[4..];
     let mut bitmap = None;
@@ -136,16 +141,16 @@ fn bitmap_settings(mut caps: &[u8], requires_rail: bool) -> Result<(u16, u16, u1
     let mut has_window_list = false;
     for _ in 0..count {
         if caps.len() < 4 {
-            return Err("truncated RDP capability header".to_owned());
+            return Err(invalid("truncated RDP capability header"));
         }
         let kind = u16::from_le_bytes([caps[0], caps[1]]);
         let size = usize::from(u16::from_le_bytes([caps[2], caps[3]]));
         if !(4..=caps.len()).contains(&size) {
-            return Err("invalid RDP capability length".to_owned());
+            return Err(invalid("invalid RDP capability length"));
         }
         if kind == 2 {
             if bitmap.is_some() || size != 28 {
-                return Err("invalid or duplicate RDP Bitmap capability".to_owned());
+                return Err(invalid("invalid or duplicate RDP Bitmap capability"));
             }
             bitmap = Some((
                 u16::from_le_bytes([caps[4], caps[5]]),
@@ -160,18 +165,18 @@ fn bitmap_settings(mut caps: &[u8], requires_rail: bool) -> Result<(u16, u16, u1
         caps = &caps[size..];
     }
     if !caps.is_empty() {
-        return Err("trailing bytes in RDP capabilities".to_owned());
+        return Err(invalid("trailing bytes in RDP capabilities"));
     }
     if requires_rail && !(has_rail && has_window_list) {
-        return Err(
-            "server did not advertise Remote Programs and Window List capabilities".to_owned(),
-        );
+        return Err(invalid(
+            "server did not advertise Remote Programs and Window List capabilities",
+        ));
     }
     bitmap
         .filter(|(bpp, width, height)| {
             matches!(bpp, 8 | 15 | 16 | 24 | 32) && *width > 0 && *height > 0
         })
-        .ok_or_else(|| "Demand Active omitted valid RDP bitmap settings".to_owned())
+        .ok_or_else(|| invalid("Demand Active omitted valid RDP bitmap settings"))
 }
 
 fn pack_share(kind: u16, source: u16, body: &[u8]) -> Vec<u8> {
@@ -182,9 +187,9 @@ fn pack_share(kind: u16, source: u16, body: &[u8]) -> Vec<u8> {
     packet
 }
 
-fn share_control(packet: &[u8]) -> Result<(u16, u16, &[u8]), String> {
+fn share_control(packet: &[u8]) -> io::Result<(u16, u16, &[u8])> {
     if packet.len() < 6 || usize::from(u16::from_le_bytes([packet[0], packet[1]])) != packet.len() {
-        return Err("invalid RDP Share Control packet length".to_owned());
+        return Err(invalid("invalid RDP Share Control packet length"));
     }
     let kind = u16::from_le_bytes([packet[2], packet[3]]);
     let source = u16::from_le_bytes([packet[4], packet[5]]);
@@ -197,7 +202,7 @@ fn send_data(
     share: u32,
     kind: u8,
     body: &[u8],
-) -> Result<(), String> {
+) -> io::Result<()> {
     let mut data = share.to_le_bytes().to_vec();
     data.extend_from_slice(&[0, 1]); // padding and STREAM_LOW
     data.extend_from_slice(&(body.len() as u16).to_le_bytes());

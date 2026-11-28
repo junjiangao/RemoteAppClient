@@ -1,8 +1,8 @@
+use super::invalid;
 use super::{mcs::Joined, DESKTOP_HEIGHT, DESKTOP_WIDTH};
 use crate::session::Application;
 use std::collections::VecDeque;
-use std::io::{Read, Write};
-use std::time::{Duration, Instant};
+use std::io::{self, Read, Write};
 
 const EXECUTE: u16 = 1;
 const SYSTEM_PARAMETERS: u16 = 3;
@@ -25,47 +25,49 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn push_chunk(&mut self, data: &[u8]) -> Result<(), String> {
+    pub fn push_chunk(&mut self, data: &[u8]) -> io::Result<()> {
         if data.len() < 8 {
-            return Err("truncated RAIL channel header".to_owned());
+            return Err(invalid("truncated RAIL channel header"));
         }
         let length = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
         let flags = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
         let fragment = &data[8..];
         if !(4..=RAIL_MESSAGE_LIMIT).contains(&length) || flags & COMPRESSED != 0 {
-            return Err("invalid RAIL channel size or compression flags".to_owned());
+            return Err(invalid("invalid RAIL channel size or compression flags"));
         }
         if flags & FIRST != 0 {
             if self.expected.is_some() {
-                return Err("new RAIL message before the previous message completed".to_owned());
+                return Err(invalid(
+                    "new RAIL message before the previous message completed",
+                ));
             }
             self.expected = Some(length);
         }
         if self.expected != Some(length) || self.pending.len() + fragment.len() > length {
-            return Err("inconsistent RAIL channel message length".to_owned());
+            return Err(invalid("inconsistent RAIL channel message length"));
         }
         self.pending.extend_from_slice(fragment);
         if flags & LAST == 0 {
             return Ok(());
         }
         if self.pending.len() != length {
-            return Err("truncated final RAIL channel fragment".to_owned());
+            return Err(invalid("truncated final RAIL channel fragment"));
         }
         let message = std::mem::take(&mut self.pending);
         self.expected = None;
         let mut orders = message.as_slice();
         while !orders.is_empty() {
             if orders.len() < 4 {
-                return Err("truncated RAIL order header".to_owned());
+                return Err(invalid("truncated RAIL order header"));
             }
             let kind = u16::from_le_bytes([orders[0], orders[1]]);
             let length = usize::from(u16::from_le_bytes([orders[2], orders[3]]));
             if !(4..=orders.len()).contains(&length) {
-                return Err("invalid RAIL order size".to_owned());
+                return Err(invalid("invalid RAIL order size"));
             }
             if matches!(kind, HANDSHAKE | HANDSHAKE_EX | EXECUTE_RESULT) {
                 if self.messages.len() >= 32 {
-                    return Err("too many pending RAIL orders".to_owned());
+                    return Err(invalid("too many pending RAIL orders"));
                 }
                 self.messages.push_back((kind, orders[4..length].to_vec()));
             }
@@ -79,10 +81,10 @@ impl Client {
         stream: &mut (impl Read + Write),
         joined: &Joined,
         channel: u16,
-    ) -> Result<(), String> {
+    ) -> io::Result<()> {
         let (kind, body) = self.next(stream, joined, channel)?;
         if !matches!((kind, body.len()), (HANDSHAKE, 4) | (HANDSHAKE_EX, 8)) {
-            return Err("server did not send a RAIL handshake".to_owned());
+            return Err(invalid("server did not send a RAIL handshake"));
         }
         // RAIL handshake values describe the implementation's build.
         send(stream, joined, channel, HANDSHAKE, &4u32.to_le_bytes())?;
@@ -100,11 +102,11 @@ impl Client {
         joined: &Joined,
         channel: u16,
         app: &Application,
-    ) -> Result<(u16, u32), String> {
+    ) -> io::Result<(u16, u32)> {
         let program = unicode(&app.program);
         let arguments = unicode(app.arguments.as_deref().unwrap_or(""));
         if program.is_empty() || program.len() > 520 || arguments.len() > 16_000 {
-            return Err("RAIL launch string exceeds the protocol limits".to_owned());
+            return Err(invalid("RAIL launch string exceeds the protocol limits"));
         }
         let mut request = Vec::new();
         for value in [0, program.len() as u16, 0, arguments.len() as u16] {
@@ -116,14 +118,14 @@ impl Client {
 
         let (kind, body) = self.next(stream, joined, channel)?;
         if kind != EXECUTE_RESULT || body.len() < 12 {
-            return Err("invalid RAIL Execute Result".to_owned());
+            return Err(invalid("invalid RAIL Execute Result"));
         }
         let program_size = usize::from(u16::from_le_bytes([body[10], body[11]]));
         if !(2..=520).contains(&program_size)
             || program_size % 2 != 0
             || body.len() != 12 + program_size
         {
-            return Err("invalid RAIL Execute Result program length".to_owned());
+            return Err(invalid("invalid RAIL Execute Result program length"));
         }
         let result = u16::from_le_bytes([body[2], body[3]]);
         let raw = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
@@ -135,15 +137,13 @@ impl Client {
         stream: &mut impl Read,
         joined: &Joined,
         channel: u16,
-    ) -> Result<(u16, Vec<u8>), String> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
+    ) -> io::Result<(u16, Vec<u8>)> {
+        loop {
             if let Some(order) = self.messages.pop_front() {
                 return Ok(order);
             }
             self.receive(stream, joined, channel)?;
         }
-        Err("timed out waiting for a RAIL response".to_owned())
     }
 
     pub fn idle(
@@ -151,25 +151,25 @@ impl Client {
         stream: &mut impl Read,
         joined: &Joined,
         channel: u16,
-    ) -> Result<(), String> {
+    ) -> io::Result<()> {
         self.receive(stream, joined, channel)?;
         if !self.messages.is_empty() {
-            return Err("unexpected RAIL handshake or result during an idle session".to_owned());
+            return Err(invalid(
+                "unexpected RAIL handshake or result during an idle session",
+            ));
         }
         Ok(())
     }
 
-    fn receive(
-        &mut self,
-        stream: &mut impl Read,
-        joined: &Joined,
-        channel: u16,
-    ) -> Result<(), String> {
+    fn receive(&mut self, stream: &mut impl Read, joined: &Joined, channel: u16) -> io::Result<()> {
         let (received_channel, data) = joined.receive_data(stream)?;
         if received_channel == channel {
             self.push_chunk(&data)?;
         } else if received_channel != joined.global_channel {
-            return Err(format!("unexpected MCS channel {}", received_channel));
+            return Err(invalid(format!(
+                "unexpected MCS channel {}",
+                received_channel
+            )));
         }
         Ok(())
     }
@@ -185,7 +185,7 @@ fn send(
     channel: u16,
     kind: u16,
     body: &[u8],
-) -> Result<(), String> {
+) -> io::Result<()> {
     let mut order = Vec::new();
     order.extend_from_slice(&kind.to_le_bytes());
     order.extend_from_slice(&((body.len() + 4) as u16).to_le_bytes());

@@ -41,6 +41,11 @@ Options:
   --help             Show help
   --version          Show version
 
+Native probe options:
+  --connect-timeout SECONDS   Deadline for each setup attempt (default 10)
+  --response-timeout SECONDS  Deadline for each RAIL launch result (default 10)
+  --retries COUNT             Additional transient setup retries (default 2)
+
 Start one app or a batch. Later launches with the same connection settings
 reuse the running session. Use the RemoteAppClient FreeRDP backend for sharing.
 ";
@@ -111,6 +116,7 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
     let mut ca_file = None;
     let mut launches = Vec::<Application>::new();
     let mut keep_alive = false;
+    let mut timing = native_rdp::Timing::default();
     while let Some(option) = args.next() {
         match option.to_str() {
             Some("--tls" | "--mcs" | "--active") if depth != ProbeDepth::Negotiation => {
@@ -120,6 +126,23 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             Some("--mcs") => depth = ProbeDepth::Mcs,
             Some("--active") => depth = ProbeDepth::Active,
             Some("--keep-alive") => keep_alive = true,
+            Some("--connect-timeout") => {
+                timing.connect = std::time::Duration::from_secs(probe_number(
+                    &mut args,
+                    "--connect-timeout",
+                    1,
+                    120,
+                )?);
+            }
+            Some("--response-timeout") => {
+                timing.response = std::time::Duration::from_secs(probe_number(
+                    &mut args,
+                    "--response-timeout",
+                    1,
+                    120,
+                )?);
+            }
+            Some("--retries") => timing.retries = probe_number(&mut args, "--retries", 0, 5)? as u8,
             Some("--ca-file") if ca_file.is_none() => {
                 ca_file = Some(args.next().ok_or("--ca-file requires a PEM file")?);
             }
@@ -161,7 +184,7 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
         return Err("--keep-alive requires at least one --launch".to_owned());
     }
     let ca_file = ca_file.as_ref().map(Path::new);
-    let (report, code) = if keep_alive {
+    if keep_alive {
         let mut owner = match shared::open_native(&endpoint, ca_file, &launches)? {
             shared::SessionAccess::Submitted => {
                 println!(
@@ -172,14 +195,36 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             }
             shared::SessionAccess::Leader(owner) => owner,
         };
-        let result = native_rdp::probe(&endpoint, depth, ca_file, &launches[..1], Some(&mut owner));
+        let result = native_rdp::probe(
+            &endpoint,
+            depth,
+            ca_file,
+            &launches[..1],
+            Some(&mut owner),
+            &timing,
+        );
         owner.finished();
-        result?
+        result
     } else {
-        native_rdp::probe(&endpoint, depth, ca_file, &launches, None)?
-    };
-    println!("{}", report);
-    Ok(code)
+        native_rdp::probe(&endpoint, depth, ca_file, &launches, None, &timing)
+    }
+}
+
+fn probe_number(
+    args: &mut impl Iterator<Item = OsString>,
+    option: &str,
+    minimum: u64,
+    maximum: u64,
+) -> Result<u64, String> {
+    args.next()
+        .and_then(|value| value.to_str()?.parse().ok())
+        .filter(|value| (minimum..=maximum).contains(value))
+        .ok_or_else(|| {
+            format!(
+                "{} requires an integer in {}..={}",
+                option, minimum, maximum
+            )
+        })
 }
 
 fn connect(destination: OsString, args: &[OsString]) -> Result<i32, String> {

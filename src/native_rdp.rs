@@ -2,15 +2,16 @@ mod active;
 mod mcs;
 mod rail;
 mod tls;
+mod transport;
 
 use crate::session::{Application, Endpoint};
-use crate::shared::Owner;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use crate::shared::{self, Owner};
+use std::io::{self, Read, Write};
 use std::path::Path;
+use std::thread;
 use std::time::Duration;
+use transport::{Deadline, Socket};
 
-const TIMEOUT: Duration = Duration::from_secs(5);
 const PROTOCOL_RDP: u32 = 0;
 const PROTOCOL_SSL: u32 = 1;
 const PROTOCOL_HYBRID: u32 = 2;
@@ -26,78 +27,190 @@ pub enum ProbeDepth {
     Active,
 }
 
+pub struct Timing {
+    pub connect: Duration,
+    pub response: Duration,
+    pub retries: u8,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            response: Duration::from_secs(10),
+            retries: 2,
+        }
+    }
+}
+
+enum Established {
+    Report(String),
+    Rail {
+        report: String,
+        stream: tls::Stream,
+        joined: mcs::Joined,
+        rail: rail::Client,
+        channel: u16,
+    },
+}
+
 pub fn probe(
     endpoint: &Endpoint,
     depth: ProbeDepth,
     ca_file: Option<&Path>,
     launches: &[Application],
     owner: Option<&mut Owner>,
-) -> Result<(String, i32), String> {
+    timing: &Timing,
+) -> Result<i32, String> {
+    for app in launches {
+        shared::validate(app)?;
+    }
     let address = endpoint.address();
-    let mut stream = connect_socket(&address)?;
-    // CredSSP must complete before MCS on servers using NLA.
+    // Retry only while a new session has no Execute requests on the wire.
+    let mut attempt = 0;
+    let connection = loop {
+        match establish(
+            &address,
+            endpoint.host(),
+            depth,
+            ca_file,
+            !launches.is_empty(),
+            owner.is_some(),
+            Deadline::after(timing.connect),
+        ) {
+            Ok(connection) => break connection,
+            Err(error) if transient(&error) && attempt < timing.retries => {
+                let delay = Duration::from_millis((250 << attempt).min(2000));
+                attempt += 1;
+                eprintln!(
+                    "{}: {}. Retry {}/{} in {} ms.",
+                    address,
+                    error,
+                    attempt,
+                    timing.retries,
+                    delay.as_millis()
+                );
+                thread::sleep(delay);
+            }
+            Err(error) => {
+                for app in launches {
+                    eprintln!("RAIL {} not sent (session setup failed)", app.program);
+                }
+                return Err(format!(
+                    "{}: {} ({} attempt(s))",
+                    address,
+                    error,
+                    attempt + 1
+                ));
+            }
+        }
+    };
+
+    match connection {
+        Established::Report(report) => {
+            println!("{}", report);
+            Ok(0)
+        }
+        Established::Rail {
+            report,
+            mut stream,
+            joined,
+            mut rail,
+            channel,
+        } => {
+            println!("{}", report);
+            let rejected = send_launches(
+                &mut stream,
+                &mut rail,
+                &joined,
+                channel,
+                launches,
+                timing.response,
+            )?;
+            if let Some(owner) = owner {
+                hold_rail(
+                    &mut stream,
+                    &mut rail,
+                    &joined,
+                    channel,
+                    owner,
+                    timing.response,
+                )?;
+            }
+            Ok(i32::from(rejected))
+        }
+    }
+}
+
+fn establish(
+    address: &str,
+    host: &str,
+    depth: ProbeDepth,
+    ca_file: Option<&Path>,
+    remote_app: bool,
+    keep_alive: bool,
+    deadline: Deadline,
+) -> io::Result<Established> {
+    let mut stream =
+        Socket::connect(address, deadline).map_err(|err| context("TCP connection", err))?;
+    if keep_alive {
+        stream
+            .enable_keepalive()
+            .map_err(|err| context("configure TCP keepalive", err))?;
+    }
     let requested = if matches!(depth, ProbeDepth::Mcs | ProbeDepth::Active) {
         PROTOCOL_SSL
     } else {
         PROTOCOL_SSL | PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX
     };
-    let selected = negotiate(&mut stream, requested)
-        .map_err(|err| format!("RDP negotiation with {}: {}", address, err))?;
+    let selected =
+        negotiate(&mut stream, requested).map_err(|err| context("RDP negotiation", err))?;
     let result = format!("{} selected {}.", address, protocol_name(selected));
     if depth == ProbeDepth::Negotiation {
-        return Ok((
-            format!("{} Probe stopped before authentication.", result),
-            0,
-        ));
+        return Ok(Established::Report(format!(
+            "{} Probe stopped before authentication.",
+            result
+        )));
     }
     if selected == PROTOCOL_RDP {
-        return Err(format!("{} This probe requires TLS.", result));
+        return Err(invalid(format!("{} This probe requires TLS.", result)));
     }
-
-    let local_address = stream
-        .local_addr()
-        .map_err(|err| format!("get local address: {}", err))?;
-    let mut stream = tls::Stream::connect(stream, endpoint.host(), ca_file)
-        .map_err(|err| format!("TLS with {}: {}", address, err))?;
+    let local_ip = stream.local_addr()?.ip();
+    let mut stream =
+        tls::Stream::connect(stream, host, ca_file).map_err(|err| context("TLS", err))?;
     if depth == ProbeDepth::Tls {
-        return Ok((
-            format!("{} TLS established and server identity verified.", result),
-            0,
-        ));
+        return Ok(Established::Report(format!(
+            "{} TLS established and server identity verified.",
+            result
+        )));
     }
 
-    let joined = mcs::connect(&mut stream, selected, !launches.is_empty())
-        .map_err(|err| format!("MCS with {}: {}", address, err))?;
+    let joined =
+        mcs::connect(&mut stream, selected, remote_app).map_err(|err| context("MCS", err))?;
     let result = format!(
         "{} TLS verified. MCS joined user channel {} and global channel {}.",
         result, joined.user_id, joined.global_channel,
     );
     if depth == ProbeDepth::Mcs {
-        return Ok((result, 0));
+        return Ok(Established::Report(result));
     }
     let mut rail = rail::Client::default();
-    let share_id = active::activate(&mut stream, &joined, local_address.ip(), &mut rail)
-        .map_err(|err| format!("RDP activation with {}: {}", address, err))?;
-    let mut report = format!("{} RDP share {:#x} activated.", result, share_id);
-    let mut code = 0;
+    let share_id = active::activate(&mut stream, &joined, local_ip, &mut rail)
+        .map_err(|err| context("RDP activation", err))?;
+    let report = format!("{} RDP share {:#x} activated.", result, share_id);
     if let Some(channel) = joined.rail_channel {
-        rail.handshake(&mut stream, &joined, channel)?;
-        if let Some(owner) = owner {
-            println!("{}", report);
-            owner.started();
-            send_launches(&mut stream, &mut rail, &joined, channel, launches)?;
-            return hold_rail(&mut stream, &mut rail, &joined, channel, owner);
-        }
-        for app in launches {
-            let (result, raw) = rail.execute(&mut stream, &joined, channel, app)?;
-            report.push('\n');
-            report.push_str(&launch_result(app, result, raw));
-            if result != 0 {
-                code = 1;
-            }
-        }
+        rail.handshake(&mut stream, &joined, channel)
+            .map_err(|err| context("RAIL handshake", err))?;
+        Ok(Established::Rail {
+            report,
+            stream,
+            joined,
+            rail,
+            channel,
+        })
+    } else {
+        Ok(Established::Report(report))
     }
-    Ok((report, code))
 }
 
 fn hold_rail(
@@ -105,20 +218,24 @@ fn hold_rail(
     rail: &mut rail::Client,
     joined: &mcs::Joined,
     channel: u16,
-    owner: &Owner,
-) -> Result<(String, i32), String> {
-    let mut batch = 0;
+    owner: &mut Owner,
+    timeout: Duration,
+) -> Result<(), String> {
     loop {
-        if let Some(apps) = owner.read_batch(batch)? {
-            send_launches(stream, rail, joined, channel, &apps)?;
-            batch = batch
-                .checked_add(1)
-                .ok_or("RemoteApp launch batch number overflow")?;
+        if let Some(apps) = owner.read_current_batch()? {
+            for app in &apps {
+                // Advance first so any request that might reach the peer is never replayed.
+                owner.advance_app();
+                execute(stream, rail, joined, channel, app, timeout)?;
+            }
+            owner.advance_batch()?;
         } else if stream
-            .wait_for_input(100)
+            .wait_for_input(Duration::from_millis(100))
             .map_err(|err| format!("wait for RDP traffic: {}", err))?
         {
-            rail.idle(stream, joined, channel)?;
+            stream.set_deadline(Deadline::after(timeout));
+            rail.idle(stream, joined, channel)
+                .map_err(|err| format!("RAIL session ended: {}", err))?;
         }
     }
 }
@@ -129,12 +246,59 @@ fn send_launches(
     joined: &mcs::Joined,
     channel: u16,
     apps: &[Application],
-) -> Result<(), String> {
-    for app in apps {
-        let (result, raw) = rail.execute(stream, joined, channel, app)?;
-        println!("{}", launch_result(app, result, raw));
+    timeout: Duration,
+) -> Result<bool, String> {
+    let mut rejected = false;
+    for (index, app) in apps.iter().enumerate() {
+        match execute(stream, rail, joined, channel, app, timeout) {
+            Ok(accepted) => rejected |= !accepted,
+            Err(error) => {
+                for pending in &apps[index + 1..] {
+                    eprintln!("RAIL {} not sent (session ended)", pending.program);
+                }
+                return Err(error);
+            }
+        }
     }
-    Ok(())
+    Ok(rejected)
+}
+
+fn execute(
+    stream: &mut tls::Stream,
+    rail: &mut rail::Client,
+    joined: &mcs::Joined,
+    channel: u16,
+    app: &Application,
+    timeout: Duration,
+) -> Result<bool, String> {
+    stream.set_deadline(Deadline::after(timeout));
+    match rail.execute(stream, joined, channel, app) {
+        Ok((result, raw)) => {
+            println!("{}", launch_result(app, result, raw));
+            Ok(result == 0)
+        }
+        Err(err) => Err(format!("RAIL {} outcome unknown: {}", app.program, err)),
+    }
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn context(phase: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {}", phase, error))
+}
+
+fn transient(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+    )
 }
 
 fn launch_result(app: &Application, result: u16, raw: u32) -> String {
@@ -154,29 +318,6 @@ fn launch_result(app: &Application, result: u16, raw: u32) -> String {
     )
 }
 
-fn connect_socket(address: &str) -> Result<TcpStream, String> {
-    let addresses = address
-        .to_socket_addrs()
-        .map_err(|err| format!("resolve {}: {}", address, err))?;
-    let mut last_error = None;
-    for addr in addresses {
-        match TcpStream::connect_timeout(&addr, TIMEOUT) {
-            Ok(stream) => {
-                stream
-                    .set_read_timeout(Some(TIMEOUT))
-                    .and_then(|_| stream.set_write_timeout(Some(TIMEOUT)))
-                    .map_err(|err| format!("set socket timeouts: {}", err))?;
-                return Ok(stream);
-            }
-            Err(err) => last_error = Some(err),
-        }
-    }
-    match last_error {
-        Some(err) => Err(format!("connect to {}: {}", address, err)),
-        None => Err(format!("no IP address found for {}", address)),
-    }
-}
-
 fn protocol_name(protocol: u32) -> &'static str {
     match protocol {
         PROTOCOL_SSL => "TLS",
@@ -186,7 +327,7 @@ fn protocol_name(protocol: u32) -> &'static str {
     }
 }
 
-fn negotiate(stream: &mut TcpStream, protocols: u32) -> Result<u32, String> {
+fn negotiate(stream: &mut Socket, protocols: u32) -> io::Result<u32> {
     // [MS-RDPBCGR] 2.2.1.1: TPKT, X.224 Connection Request, RDP_NEG_REQ.
     let mut request = [
         3, 0, 0, 19, // TPKT header
@@ -196,32 +337,32 @@ fn negotiate(stream: &mut TcpStream, protocols: u32) -> Result<u32, String> {
     request[15..].copy_from_slice(&protocols.to_le_bytes());
     stream
         .write_all(&request)
-        .map_err(|err| format!("send X.224 Connection Request: {}", err))?;
+        .map_err(|err| context("send X.224 Connection Request", err))?;
 
     // [MS-RDPBCGR] 2.2.1.2: the confirm has only one optional 8-byte structure.
     let mut header = [0; 4];
     stream
         .read_exact(&mut header)
-        .map_err(|err| format!("read TPKT header: {}", err))?;
+        .map_err(|err| context("read TPKT header", err))?;
     let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
     if header[0] != 3 || !matches!(length, 11 | 19) {
-        return Err("invalid TPKT header for X.224 Connection Confirm".to_owned());
+        return Err(invalid("invalid TPKT header for X.224 Connection Confirm"));
     }
 
     let mut confirm = [0; 15];
     let confirm = &mut confirm[..length - header.len()];
     stream
         .read_exact(confirm)
-        .map_err(|err| format!("read X.224 Connection Confirm: {}", err))?;
+        .map_err(|err| context("read X.224 Connection Confirm", err))?;
     if usize::from(confirm[0]) != confirm.len() - 1 || confirm[1] != 0xd0 {
-        return Err("invalid X.224 Connection Confirm".to_owned());
+        return Err(invalid("invalid X.224 Connection Confirm"));
     }
     let negotiation = &confirm[7..];
     if negotiation.is_empty() {
         return Ok(PROTOCOL_RDP);
     }
     if negotiation[2..4] != [8, 0] {
-        return Err("invalid RDP negotiation packet length".to_owned());
+        return Err(invalid("invalid RDP negotiation packet length"));
     }
 
     let protocol = u32::from_le_bytes([
@@ -236,10 +377,10 @@ fn negotiate(stream: &mut TcpStream, protocols: u32) -> Result<u32, String> {
         {
             Ok(protocol)
         }
-        2 => Err(format!(
+        2 => Err(invalid(format!(
             "server selected an unrequested security protocol ({:#x})",
             protocol
-        )),
+        ))),
         3 => {
             let reason = match protocol {
                 1 => "TLS or CredSSP required",
@@ -251,11 +392,11 @@ fn negotiate(stream: &mut TcpStream, protocols: u32) -> Result<u32, String> {
                 7 => "Microsoft Entra authentication required",
                 _ => "unknown reason",
             };
-            Err(format!(
+            Err(invalid(format!(
                 "server rejected negotiation ({:#x}): {}",
                 protocol, reason
-            ))
+            )))
         }
-        _ => Err("invalid RDP negotiation packet type".to_owned()),
+        _ => Err(invalid("invalid RDP negotiation packet type")),
     }
 }
