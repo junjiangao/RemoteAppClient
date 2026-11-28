@@ -18,7 +18,7 @@ const PROTOCOL_HYBRID_EX: u32 = 8;
 const DESKTOP_WIDTH: u16 = 1024;
 const DESKTOP_HEIGHT: u16 = 768;
 
-#[derive(Copy, Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum ProbeDepth {
     Negotiation,
     Tls,
@@ -138,7 +138,20 @@ fn send_launches(
 }
 
 fn launch_result(app: &Application, result: u16, raw: u32) -> String {
-    format!("RAIL {} result={:#x} raw={:#x}", app.program, result, raw)
+    let reason = match result {
+        0 => "accepted",
+        1 => "server is not monitoring its input desktop",
+        2 => "server could not decode the request",
+        3 => "blocked by server policy",
+        5 => "application or path not found",
+        6 => "server failed to launch the application",
+        7 => "remote session is locked",
+        _ => "unrecognized server result",
+    };
+    format!(
+        "RAIL {} result={:#x} raw={:#x} ({})",
+        app.program, result, raw, reason
+    )
 }
 
 fn connect_socket(address: &str) -> Result<TcpStream, String> {

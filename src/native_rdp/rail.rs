@@ -207,3 +207,24 @@ fn send(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Client, HANDSHAKE};
+
+    #[test]
+    fn matches_and_reassembles_rail_fragments() {
+        let mut client = Client::default();
+        let first = [8, 0, 0, 0, 1, 0, 0, 0, 5, 0, 8, 0];
+        let last = [8, 0, 0, 0, 2, 0, 0, 0, 0xb1, 0x1d, 0, 0];
+        assert!(client.push_chunk(&last).is_err());
+        client.push_chunk(&first).unwrap();
+        assert!(client.messages.is_empty());
+        client.push_chunk(&last).unwrap();
+        assert_eq!(
+            client.messages.pop_front(),
+            Some((HANDSHAKE, vec![0xb1, 0x1d, 0, 0]))
+        );
+        assert!(client.expected.is_none());
+    }
+}

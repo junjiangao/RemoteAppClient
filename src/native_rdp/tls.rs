@@ -59,6 +59,7 @@ extern "C" {
     fn SSL_ctrl(ssl: *mut Ssl, command: c_int, argument: c_long, pointer: *mut c_void) -> c_long;
     fn SSL_set1_host(ssl: *mut Ssl, host: *const c_char) -> c_int;
     fn SSL_get0_param(ssl: *mut Ssl) -> *mut X509VerifyParam;
+    fn SSL_get_verify_result(ssl: *const Ssl) -> c_long;
     fn SSL_connect(ssl: *mut Ssl) -> c_int;
     fn SSL_read(ssl: *mut Ssl, buffer: *mut c_void, size: c_int) -> c_int;
     fn SSL_write(ssl: *mut Ssl, buffer: *const c_void, size: c_int) -> c_int;
@@ -69,6 +70,7 @@ extern "C" {
 #[link(name = "crypto")]
 extern "C" {
     fn X509_VERIFY_PARAM_set1_ip_asc(param: *mut X509VerifyParam, ip: *const c_char) -> c_int;
+    fn X509_verify_cert_error_string(error: c_long) -> *const c_char;
     fn ERR_clear_error();
     fn ERR_get_error() -> c_ulong;
     fn ERR_error_string_n(error: c_ulong, buffer: *mut c_char, length: usize);
@@ -195,7 +197,18 @@ impl Stream {
             }
             ERR_clear_error();
             let result = SSL_connect(ssl);
-            stream.io_result(result, "TLS handshake")?;
+            if let Err(error) = stream.io_result(result, "TLS handshake") {
+                let verification = SSL_get_verify_result(ssl);
+                if verification != 0 {
+                    let reason = CStr::from_ptr(X509_verify_cert_error_string(verification))
+                        .to_string_lossy();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("certificate verify failed ({})", reason),
+                    ));
+                }
+                return Err(error);
+            }
             if result != 1 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
