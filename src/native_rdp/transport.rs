@@ -92,6 +92,7 @@ pub fn wait_activity(
     socket: RawFd,
     queue: Option<RawFd>,
     tls_buffered: bool,
+    queue_buffered: bool,
 ) -> io::Result<Activity> {
     let mut descriptors = [
         PollFd {
@@ -105,7 +106,7 @@ pub fn wait_activity(
             revents: 0,
         },
     ];
-    let timeout = if tls_buffered {
+    let timeout = if tls_buffered || queue_buffered {
         0
     } else if queue.is_some() {
         -1
@@ -117,7 +118,7 @@ pub fn wait_activity(
         if ready >= 0 {
             return Ok(Activity {
                 socket: tls_buffered || descriptors[0].revents != 0,
-                queue: queue.is_none() || descriptors[1].revents != 0,
+                queue: queue_buffered || queue.is_none() || descriptors[1].revents != 0,
             });
         }
         let error = io::Error::last_os_error();

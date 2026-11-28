@@ -1,4 +1,6 @@
-use super::{graphics::Rect, invalid};
+mod keyboard;
+
+use super::{graphics::Rect, input, invalid};
 use std::ffi::CString;
 use std::io;
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
@@ -8,6 +10,36 @@ use std::ptr;
 type Display = *mut c_void;
 type Xid = c_ulong;
 type Gc = *mut c_void;
+const XKB_CORE_KEYBOARD: c_uint = 0x0100;
+
+#[repr(C)]
+struct KeyboardNames {
+    // Public XkbNamesRec prefix through the physical key names.
+    keycodes: Xid,
+    geometry: Xid,
+    symbols: Xid,
+    types: Xid,
+    compat: Xid,
+    virtual_modifiers: [Xid; 16],
+    indicators: [Xid; 32],
+    groups: [Xid; 4],
+    keys: *const [u8; 4],
+}
+
+#[repr(C)]
+struct KeyboardDescription {
+    // Public XkbDescRec prefix through the names pointer.
+    display: Display,
+    flags: u16,
+    device_spec: u16,
+    min_key_code: u8,
+    max_key_code: u8,
+    controls: *mut c_void,
+    server: *mut c_void,
+    map: *mut c_void,
+    indicators: *mut c_void,
+    names: *const KeyboardNames,
+}
 
 #[repr(C)]
 struct Image {
@@ -43,9 +75,50 @@ struct ClientMessage {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct PointerPosition {
+    kind: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Display,
+    window: Xid,
+    root: Xid,
+    subwindow: Xid,
+    time: c_ulong,
+    x: c_int,
+    y: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KeyOrButton {
+    // XKeyEvent and XButtonEvent share this layout through keycode/button.
+    position: PointerPosition,
+    root_x: c_int,
+    root_y: c_int,
+    state: c_uint,
+    code: c_uint,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FocusChange {
+    kind: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: Display,
+    window: Xid,
+    mode: c_int,
+    detail: c_int,
+}
+
+#[repr(C)]
 union Event {
     kind: c_int,
     client_message: ClientMessage,
+    pointer: PointerPosition,
+    key_or_button: KeyOrButton,
+    focus: FocusChange,
     pad: [c_long; 24],
 }
 
@@ -116,11 +189,100 @@ xlib! {
     flush = XFlush: fn(Display) -> c_int;
     pending = XPending: fn(Display) -> c_int;
     next = XNextEvent: fn(Display, *mut Event) -> c_int;
+    keyboard = XkbGetMap: fn(Display, c_uint, c_uint) -> *mut KeyboardDescription;
+    key_names = XkbGetNames: fn(Display, c_uint, *mut KeyboardDescription) -> c_int;
+    free_keyboard = XkbFreeKeyboard: fn(*mut KeyboardDescription, c_uint, c_int) -> ();
+    indicators = XkbGetIndicatorState: fn(Display, c_uint, *mut c_uint) -> c_int;
+    autorepeat = XkbSetDetectableAutoRepeat: fn(Display, c_int, *mut c_int) -> c_int;
+    query_keys = XQueryKeymap: fn(Display, *mut c_char) -> c_int;
+}
+
+struct Keyboard {
+    scancodes: [Option<input::ScanCode>; 256],
+    lock_masks: [u32; 4],
+}
+
+impl Keyboard {
+    fn load(x: &Xlib, display: Display) -> Option<Self> {
+        const XKB_NAMES_MASK: c_uint = (1 << 8) | (1 << 9); // Indicator and key names.
+        const XKB_ALL_COMPONENTS: c_uint = 0x7f;
+        unsafe {
+            let keyboard = (x.keyboard)(display, 0, XKB_CORE_KEYBOARD);
+            if keyboard.is_null() {
+                return None;
+            }
+            if (x.key_names)(display, XKB_NAMES_MASK, keyboard) != 0 {
+                (x.free_keyboard)(keyboard, XKB_ALL_COMPONENTS, 1);
+                return None;
+            }
+            let desc = &*keyboard;
+            let result = desc
+                .names
+                .as_ref()
+                .filter(|names| !names.keys.is_null())
+                .map(|names| {
+                    let mut scancodes = [None; 256];
+                    let key_names =
+                        std::slice::from_raw_parts(names.keys, usize::from(desc.max_key_code) + 1);
+                    for index in usize::from(desc.min_key_code)..key_names.len() {
+                        scancodes[index] = keyboard::key(key_names[index]);
+                    }
+                    let indicators = [
+                        b"Scroll Lock\0".as_slice(),
+                        b"Num Lock\0",
+                        b"Caps Lock\0",
+                        b"Kana\0",
+                    ];
+                    let lock_masks = indicators.map(|name| {
+                        let atom = (x.atom)(display, name.as_ptr().cast(), 1);
+                        if atom == 0 {
+                            return 0;
+                        }
+                        names
+                            .indicators
+                            .iter()
+                            .position(|&indicator| indicator == atom)
+                            .map_or(0, |index| 1 << index)
+                    });
+                    (x.autorepeat)(display, 1, ptr::null_mut());
+                    Self {
+                        scancodes,
+                        lock_masks,
+                    }
+                });
+            (x.free_keyboard)(keyboard, XKB_ALL_COMPONENTS, 1);
+            result
+        }
+    }
+
+    fn focus(&self, x: &Xlib, display: Display, input: &mut input::Queue) {
+        let mut indicators = 0;
+        if unsafe { (x.indicators)(display, XKB_CORE_KEYBOARD, &mut indicators) } == 0 {
+            let mut locks = 0;
+            for (index, mask) in self.lock_masks.iter().enumerate() {
+                if mask & indicators != 0 {
+                    locks |= 1 << index;
+                }
+            }
+            input.synchronize(locks);
+        }
+        let mut pressed = [0u8; 32];
+        unsafe { (x.query_keys)(display, pressed.as_mut_ptr().cast()) };
+        // Restore held modifiers without replaying text keys used during a local focus switch.
+        for (code, &key) in self.scancodes.iter().enumerate() {
+            if let Some(key) = key {
+                if key.is_modifier() && pressed[code / 8] & (1 << (code % 8)) != 0 {
+                    input.key(key, true);
+                }
+            }
+        }
+    }
 }
 
 pub struct Connection {
     lib: Xlib,
     display: Display,
+    keyboard: Option<Keyboard>,
 }
 
 impl Connection {
@@ -133,13 +295,23 @@ impl Connection {
                 "could not open X11 display (set DISPLAY and check X11 authorization)",
             ));
         }
-        Ok(Self { lib, display })
+        let keyboard = Keyboard::load(&lib, display);
+        if keyboard.is_none() {
+            eprintln!("X11 keyboard input is unavailable because XKB physical key names could not be read.");
+        }
+        Ok(Self {
+            lib,
+            display,
+            keyboard,
+        })
     }
 
     pub fn window(&self, bounds: Rect, title: &str) -> io::Result<Window<'_>> {
         const ZPIXMAP: c_int = 2;
         const EXPOSE_MASK: c_long = 1 << 15;
         const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
+        const FOCUS_CHANGE_MASK: c_long = 1 << 21;
+        const INPUT_MASK: c_long = 1 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 6;
         let title = CString::new(title).map_err(|_| invalid("invalid window title"))?;
         let width = bounds.right as c_uint;
         let height = bounds.bottom as c_uint;
@@ -189,7 +361,11 @@ impl Connection {
             let protocols = (x.atom)(display, b"WM_PROTOCOLS\0".as_ptr().cast(), 0);
             let mut delete = (x.atom)(display, b"WM_DELETE_WINDOW\0".as_ptr().cast(), 0);
             (x.protocols)(display, id, &mut delete, 1);
-            (x.select)(display, id, EXPOSE_MASK | STRUCTURE_NOTIFY_MASK);
+            (x.select)(
+                display,
+                id,
+                EXPOSE_MASK | STRUCTURE_NOTIFY_MASK | FOCUS_CHANGE_MASK | INPUT_MASK,
+            );
             (x.name)(display, id, title.as_ptr());
             (x.map)(display, id);
             (x.flush)(display);
@@ -201,6 +377,7 @@ impl Connection {
                 protocols,
                 delete,
                 bounds,
+                focused: false,
             })
         }
     }
@@ -220,6 +397,7 @@ pub struct Window<'a> {
     protocols: Xid,
     delete: Xid,
     bounds: Rect,
+    focused: bool,
 }
 
 impl Window<'_> {
@@ -253,7 +431,19 @@ impl Window<'_> {
         }
     }
 
-    pub fn process_events(&mut self, pixels: &[u32]) -> bool {
+    pub fn has_events(&self) -> bool {
+        unsafe { (self.connection.lib.pending)(self.connection.display) > 0 }
+    }
+
+    pub fn process_events(&mut self, pixels: &[u32], input: &mut input::Queue) -> bool {
+        const KEY_PRESS: c_int = 2;
+        const KEY_RELEASE: c_int = 3;
+        const BUTTON_PRESS: c_int = 4;
+        const BUTTON_RELEASE: c_int = 5;
+        const MOTION: c_int = 6;
+        const FOCUS_IN: c_int = 9;
+        const FOCUS_OUT: c_int = 10;
+        const NOTIFY_INFERIOR: c_int = 2;
         const EXPOSE: c_int = 12;
         const DESTROY_NOTIFY: c_int = 17;
         const CLIENT_MESSAGE: c_int = 33;
@@ -261,11 +451,51 @@ impl Window<'_> {
         let display = self.connection.display;
         let mut repaint = false;
         unsafe {
-            let count = (x.pending)(display);
+            let count = (x.pending)(display).min(128);
             for _ in 0..count {
                 let mut event = Event { pad: [0; 24] };
                 (x.next)(display, &mut event);
                 match event.kind {
+                    KEY_PRESS | KEY_RELEASE if self.focused => {
+                        let code = event.key_or_button.code as usize;
+                        if let Some(key) = self
+                            .connection
+                            .keyboard
+                            .as_ref()
+                            .and_then(|keyboard| keyboard.scancodes.get(code))
+                            .copied()
+                            .flatten()
+                        {
+                            input.key(key, event.kind == KEY_PRESS);
+                        }
+                    }
+                    BUTTON_PRESS | BUTTON_RELEASE => {
+                        let button = event.key_or_button;
+                        let pressed = event.kind == BUTTON_PRESS;
+                        if let (Ok(code), Some(position)) = (
+                            u8::try_from(button.code),
+                            self.remote_position(button.position, !pressed && input.dragging()),
+                        ) {
+                            input.button(code, pressed, position);
+                        }
+                    }
+                    MOTION => {
+                        if let Some(position) =
+                            self.remote_position(event.pointer, input.dragging())
+                        {
+                            input.pointer(position);
+                        }
+                    }
+                    FOCUS_IN if event.focus.detail != NOTIFY_INFERIOR && !self.focused => {
+                        self.focused = true;
+                        if let Some(keyboard) = &self.connection.keyboard {
+                            keyboard.focus(x, display, input);
+                        }
+                    }
+                    FOCUS_OUT if event.focus.detail != NOTIFY_INFERIOR => {
+                        self.focused = false;
+                        input.release_all();
+                    }
                     EXPOSE => repaint = true,
                     DESTROY_NOTIFY => return false,
                     CLIENT_MESSAGE => {
@@ -286,6 +516,19 @@ impl Window<'_> {
             self.present(pixels, self.bounds);
         }
         true
+    }
+
+    fn remote_position(&self, pointer: PointerPosition, clamp: bool) -> Option<(u16, u16)> {
+        let max_x = self.bounds.right as c_int - 1;
+        let max_y = self.bounds.bottom as c_int - 1;
+        if clamp || ((0..=max_x).contains(&pointer.x) && (0..=max_y).contains(&pointer.y)) {
+            Some((
+                pointer.x.clamp(0, max_x) as u16,
+                pointer.y.clamp(0, max_y) as u16,
+            ))
+        } else {
+            None
+        }
     }
 }
 

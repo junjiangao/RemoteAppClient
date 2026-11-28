@@ -3,6 +3,7 @@ mod auth;
 mod bitmap;
 mod fast_path;
 mod graphics;
+mod input;
 mod mcs;
 mod rail;
 mod settings;
@@ -80,6 +81,7 @@ enum Established {
         stream: tls::Stream,
         joined: mcs::Joined,
         share_id: u32,
+        input_flags: u16,
         graphics: Box<graphics::Graphics>,
     },
 }
@@ -171,7 +173,7 @@ pub fn view(
     login: Option<(&Account, Password)>,
 ) -> Result<i32, String> {
     let display = x11::Connection::open().map_err(|error| error.to_string())?;
-    let (report, mut stream, joined, share_id, mut graphics) = match connect(
+    let (report, mut stream, joined, share_id, input_flags, mut graphics) = match connect(
         endpoint,
         Mode::Desktop,
         setup,
@@ -183,8 +185,9 @@ pub fn view(
             stream,
             joined,
             share_id,
+            input_flags,
             graphics,
-        } => (report, stream, joined, share_id, graphics),
+        } => (report, stream, joined, share_id, input_flags, graphics),
         _ => return Err("desktop session did not activate".to_owned()),
     };
     let title = format!("RemoteAppClient - {}", endpoint.address());
@@ -193,16 +196,27 @@ pub fn view(
         .map_err(|error| error.to_string())?;
     println!("{}", report);
 
-    while window.process_events(&graphics.pixels) {
+    let mut input = input::Queue::new(input_flags);
+    loop {
+        if !window.process_events(&graphics.pixels, &mut input) {
+            input.release_all();
+            stream.set_deadline(Deadline::after(Duration::from_secs(1)));
+            let _ = input.send(&mut stream, &joined, share_id);
+            let _ = mcs::disconnect(&mut stream);
+            return Ok(0);
+        }
+        if !input.is_empty() {
+            stream.set_deadline(Deadline::after(setup.timing.response));
+            input
+                .send(&mut stream, &joined, share_id)
+                .map_err(|error| format!("sending desktop input: {}", error))?;
+        }
         if let Some(region) = graphics.take_damage() {
             window.present(&graphics.pixels, region);
         }
         let activity = stream
-            .wait_for_activity(Some(window.fd()))
+            .wait_for_activity(Some(window.fd()), window.has_events())
             .map_err(|error| format!("waiting for desktop events: {}", error))?;
-        if activity.queue && !window.process_events(&graphics.pixels) {
-            break;
-        }
         if activity.socket {
             stream.set_deadline(Deadline::after(setup.timing.response));
             let result = match joined.receive_data(&mut stream) {
@@ -218,9 +232,6 @@ pub fn view(
             result.map_err(|error| format!("native desktop session ended: {}", error))?;
         }
     }
-    stream.set_deadline(Deadline::after(Duration::from_secs(1)));
-    let _ = mcs::disconnect(&mut stream);
-    Ok(0)
 }
 
 fn connect(
@@ -372,6 +383,7 @@ fn establish(
             stream,
             joined,
             share_id: display.share_id,
+            input_flags: display.input_flags,
             graphics: Box::new(graphics),
         })
     } else if let Some(channel) = joined.rail_channel {
@@ -449,7 +461,7 @@ fn hold_rail(
             continue;
         }
         let activity = stream
-            .wait_for_activity(watch.as_ref().map(AsRawFd::as_raw_fd))
+            .wait_for_activity(watch.as_ref().map(AsRawFd::as_raw_fd), false)
             .map_err(|err| format!("wait for RDP traffic or launch requests: {}", err))?;
         queue_ready = activity.queue;
         if queue_ready {

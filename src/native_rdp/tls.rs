@@ -168,9 +168,13 @@ impl Stream {
         self.socket.deadline = deadline;
     }
 
-    pub fn wait_for_activity(&self, queue: Option<RawFd>) -> io::Result<Activity> {
+    pub fn wait_for_activity(
+        &self,
+        queue: Option<RawFd>,
+        queue_buffered: bool,
+    ) -> io::Result<Activity> {
         let tls_buffered = unsafe { SSL_pending(self.ssl.as_ptr()) } > 0;
-        wait_activity(self.socket.as_raw_fd(), queue, tls_buffered)
+        wait_activity(self.socket.as_raw_fd(), queue, tls_buffered, queue_buffered)
     }
 
     pub fn connect(socket: Socket, host: &str, ca_file: Option<&Path>) -> io::Result<Self> {

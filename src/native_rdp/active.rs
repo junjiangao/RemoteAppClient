@@ -1,5 +1,6 @@
 use super::{
     graphics::{Graphics, MAX_FAST_UPDATE},
+    input::OPTIONAL_POINTER_FLAGS,
     mcs::{Incoming, Joined},
     rail,
 };
@@ -18,6 +19,7 @@ pub struct Display {
     pub width: u16,
     pub height: u16,
     pub bpp: u16,
+    pub input_flags: u16,
 }
 
 pub fn activate(
@@ -132,6 +134,7 @@ pub fn activate(
                         width,
                         height,
                         bpp,
+                        input_flags: caps.input_flags,
                     },
                     graphics,
                 ));
@@ -275,6 +278,7 @@ fn check_license(packet: &[u8]) -> io::Result<()> {
 struct ServerCapabilities {
     bitmap: (u16, u16, u16),
     refresh_rect: bool,
+    input_flags: u16,
 }
 
 fn capabilities(mut caps: &[u8], requires_rail: bool) -> io::Result<ServerCapabilities> {
@@ -282,6 +286,7 @@ fn capabilities(mut caps: &[u8], requires_rail: bool) -> io::Result<ServerCapabi
     caps = &caps[4..];
     let mut bitmap = None;
     let mut refresh_rect = false;
+    let mut input_flags = 0;
     let mut has_rail = false;
     let mut has_window_list = false;
     for _ in 0..count {
@@ -304,6 +309,8 @@ fn capabilities(mut caps: &[u8], requires_rail: bool) -> io::Result<ServerCapabi
                 u16::from_le_bytes([caps[12], caps[13]]),
                 u16::from_le_bytes([caps[14], caps[15]]),
             ));
+        } else if kind == 13 && size == 88 {
+            input_flags = u16::from_le_bytes([caps[4], caps[5]]);
         } else if kind == 23 && size == 8 {
             has_rail = caps[4] & 1 != 0;
         } else if kind == 24 && size == 11 {
@@ -326,6 +333,7 @@ fn capabilities(mut caps: &[u8], requires_rail: bool) -> io::Result<ServerCapabi
         .map(|bitmap| ServerCapabilities {
             bitmap,
             refresh_rect,
+            input_flags,
         })
         .ok_or_else(|| invalid("Demand Active omitted valid RDP bitmap settings"))
 }
@@ -347,7 +355,7 @@ fn share_control(packet: &[u8]) -> io::Result<(u16, u16, &[u8])> {
     Ok((kind, source, &packet[6..]))
 }
 
-fn send_data(
+pub fn send_data(
     stream: &mut impl Write,
     joined: &Joined,
     share: u32,
@@ -406,7 +414,8 @@ fn confirm_active(
     add(19, &[0; 36]); // no bitmap caches
     add(8, &[0; 6]); // no color pointer cache
     let mut input = [0; 84];
-    input[0] = 1; // INPUT_FLAG_SCANCODES
+    let flags = 1 | if desktop { OPTIONAL_POINTER_FLAGS } else { 0 }; // INPUT_FLAG_SCANCODES
+    input[..2].copy_from_slice(&flags.to_le_bytes());
     input[4..8].copy_from_slice(&keyboard_layout.to_le_bytes());
     input[8] = 4;
     input[16] = 12;
