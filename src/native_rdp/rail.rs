@@ -31,6 +31,13 @@ pub struct Client {
 }
 
 impl Client {
+    pub fn new(trace_geometry: bool) -> Self {
+        Self {
+            windows: Windows::new(trace_geometry),
+            ..Self::default()
+        }
+    }
+
     pub fn push_chunk(&mut self, data: &[u8]) -> io::Result<()> {
         if data.len() < 8 {
             return Err(invalid("truncated RAIL channel header"));

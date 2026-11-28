@@ -58,6 +58,7 @@ pub struct Setup<'a> {
     pub ca_file: Option<&'a Path>,
     pub timing: &'a Timing,
     pub client: &'a ClientSettings,
+    pub window_info: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -363,7 +364,7 @@ fn establish(
     if depth == ProbeDepth::Mcs {
         return Ok(Established::Report(result));
     }
-    let mut rail = rail::Client::default();
+    let mut rail = rail::Client::new(setup.window_info);
     let (display, graphics) = active::activate(
         &mut stream,
         &joined,

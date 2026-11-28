@@ -48,6 +48,7 @@ remoteapp-client probe rds.example.net --active --path 'C:\Program Files\Tools\V
 | `--keepalive-interval SECONDS` | 连续未收到回应时的 TCP 探测间隔，默认 10 秒。 |
 | `--keepalive-probes COUNT` | 判定对端无响应前容许的连续失败探测次数，默认 3 次。 |
 | `--close-window ID` | 向已有自研会话提交单窗口关闭请求。使用会话日志中 `RAIL window … created` 的 ID，接受十进制或 `0x` 十六进制。 |
+| `--window-info` | 由持有自研 RemoteApp 会话的进程记录变化的窗口坐标、大小、客户区、调整边距及可见区域。可在 `probe --active` 启动 RemoteApp 或 `open --native` 时指定。 |
 | `--ca-file FILE` | 为 TLS 连接使用指定的 PEM CA 证书文件。默认使用系统 CA。提交关闭请求时使用与会话相同的 CA 配置。 |
 | `--connect-timeout SECONDS` | 每次建立连接的总时限，覆盖 DNS、TCP、TLS 和所选协议阶段，默认 10 秒。 |
 | `--response-timeout SECONDS` | 每个 RAIL 启动请求从发送到收到回执的总时限，默认 10 秒。 |
@@ -80,6 +81,8 @@ remoteapp-client probe rds.example.net --close-window 0x32 --user 'CONTOSO\alice
 ```
 
 追加应用时可以省略协商参数，沿用现有会话的配置。如果显式指定任意协商或性能选项，整套配置必须与建立会话时相同。关闭窗口时也要使用建立会话时的账号和 CA 配置。
+
+排查应用窗口裁剪时，可在启动持有会话的命令中加入 `--window-info`。日志按 RAIL 窗口 ID 输出坐标和边界变化，并列出每组矩形的总数及前四个坐标。日志可用于对照服务端截图与窗口可见区域。
 
 安全协议拒绝、证书校验失败和无效报文会立即结束。RAIL 请求发出后发生连接故障或回执超时，日志标记该请求为 `outcome unknown`，未发送的队列请求为 `not sent`。这条连接随后结束，避免再次发送可能已经在服务端执行的启动请求。共享测试连接启用 TCP keepalive 来检测无响应的对端。
 

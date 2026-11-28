@@ -68,6 +68,7 @@ Native options:
   --args ARGS, --app-args ARGS  Windows command line for the preceding app
   --workdir DIR, --app-workdir DIR  Windows working directory for the preceding app
   --keep-alive                Enable TCP keepalive (hold the session for later launches in probe mode)
+  --window-info               Trace RemoteApp window geometry from the session holder
   --connect-timeout SECONDS   Deadline for each setup attempt (default 10)
   --response-timeout SECONDS  Deadline for a desktop update or RAIL launch result (default 10)
   --retries COUNT             Additional transient setup retries (default 2)
@@ -209,6 +210,7 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             || native.password_stdin
             || native.core_options
             || native.performance_options
+            || native.window_info
         {
             return Err(
                 "--close-window requires an existing native session and cannot start one"
@@ -234,6 +236,7 @@ struct NativeOptions {
     user: Option<String>,
     domain: Option<String>,
     password_stdin: bool,
+    window_info: bool,
 }
 
 impl NativeOptions {
@@ -242,6 +245,7 @@ impl NativeOptions {
             ca_file: self.ca_file.as_deref(),
             timing: &self.timing,
             client: &self.client,
+            window_info: self.window_info,
         }
     }
 
@@ -252,6 +256,7 @@ impl NativeOptions {
     ) -> Result<(), String> {
         match option.to_str() {
             Some("--keep-alive") => self.keep_alive = true,
+            Some("--window-info") => self.window_info = true,
             Some("--password-stdin") => self.password_stdin = true,
             Some(option @ ("--user" | "-u" | "--domain" | "-d")) => {
                 let value = args
@@ -381,6 +386,11 @@ fn run_native(
     if options.performance_options && depth != ProbeDepth::Active {
         return Err("native performance options require --active".to_owned());
     }
+    if options.window_info
+        && (depth != ProbeDepth::Active || (launches.is_empty() && !options.keep_alive))
+    {
+        return Err("--window-info requires an active RemoteApp session".to_owned());
+    }
     let setup = options.setup();
     if options.keep_alive {
         let mut owner = match shared::open_native(
@@ -392,6 +402,9 @@ fn run_native(
             options.core_options || options.performance_options,
         )? {
             shared::SessionAccess::Submitted => {
+                if options.window_info {
+                    eprintln!("Window geometry logging is set by the process that opened the native session.");
+                }
                 if launches.is_empty() {
                     println!("Native session already held for this endpoint.");
                 } else {
@@ -474,6 +487,9 @@ fn view_desktop(endpoint: &Endpoint, args: &[OsString]) -> Result<i32, String> {
         options.apply(&option, &mut args)?;
     }
     options.validate()?;
+    if options.window_info {
+        return Err("--window-info requires an active RemoteApp session".to_owned());
+    }
     if options.client.bpp == 8 {
         return Err("native desktop rendering requires --bpp 15, 16, 24, or 32".to_owned());
     }

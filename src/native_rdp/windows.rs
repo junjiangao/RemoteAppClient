@@ -1,4 +1,7 @@
+mod geometry;
+
 use super::{fast_path, invalid};
+use geometry::Geometry;
 use std::collections::BTreeMap;
 use std::io;
 
@@ -6,15 +9,30 @@ const WINDOW_ORDER: u8 = (0x0b << 2) | 0x02;
 const TYPE_WINDOW: u32 = 0x0100_0000;
 const NEW: u32 = 0x1000_0000;
 const DELETED: u32 = 0x2000_0000;
+const ICON: u32 = 0x4000_0000;
+const CACHED_ICON: u32 = 0x8000_0000;
+
+#[derive(Default)]
+struct Window {
+    close_requested: bool,
+    geometry: Geometry,
+}
 
 #[derive(Default)]
 pub struct Windows {
-    // The boolean records whether a close request has been sent for the current window.
-    open: BTreeMap<u32, bool>,
+    open: BTreeMap<u32, Window>,
     fragments: Option<Vec<u8>>,
+    trace_geometry: bool,
 }
 
 impl Windows {
+    pub fn new(trace_geometry: bool) -> Self {
+        Self {
+            trace_geometry,
+            ..Self::default()
+        }
+    }
+
     pub fn receive(&mut self, packet: &[u8]) -> io::Result<()> {
         // A slow-path Share Data PDU with an uncompressed Orders Update.
         if packet.len() < 20
@@ -111,29 +129,42 @@ impl Windows {
         }
         let id = u32::from_le_bytes([order[7], order[8], order[9], order[10]]);
         match flags & (NEW | DELETED) {
-            NEW => {
-                if self.open.len() >= 4096 && !self.open.contains_key(&id) {
-                    return Err(invalid("too many remote windows"));
-                }
-                if self.open.insert(id, false).is_none() {
-                    println!("RAIL window {:#x} created", id);
-                }
-            }
             DELETED if order.len() == 11 => {
                 if self.open.remove(&id).is_some() {
                     println!("RAIL window {:#x} deleted", id);
                 }
+                return Ok(());
             }
-            0 => {} // Property update for a known or hidden window.
+            0 | NEW => {}
             _ => return Err(invalid("invalid RAIL window lifecycle flags")),
+        }
+        if flags & (ICON | CACHED_ICON) != 0 {
+            return Ok(());
+        }
+        let exists = self.open.contains_key(&id);
+        if !exists && flags & NEW == 0 {
+            return Ok(());
+        }
+        if !exists && self.open.len() >= 4096 {
+            return Err(invalid("too many remote windows"));
+        }
+        let geometry = Geometry::read(flags & !(TYPE_WINDOW | NEW), &order[11..])?;
+        let window = self.open.entry(id).or_default();
+        if !exists {
+            println!("RAIL window {:#x} created", id);
+        }
+        if let Some(geometry) = geometry {
+            if window.geometry.apply(geometry) && self.trace_geometry {
+                window.geometry.trace(id);
+            }
         }
         Ok(())
     }
 
     pub fn mark_close(&mut self, id: u32) -> bool {
         match self.open.get_mut(&id) {
-            Some(requested) if !*requested => {
-                *requested = true;
+            Some(window) if !window.close_requested => {
+                window.close_requested = true;
                 true
             }
             _ => false,
