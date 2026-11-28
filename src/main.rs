@@ -6,12 +6,14 @@ mod shared;
 
 use backend::{Backend, Certificate, LogLevel, Performance, RunOptions};
 use session::{
-    application_program, validate_value, windows_program_path, Application, Gateway, Session,
+    application_program, validate_value, windows_program_path, Application, Endpoint, Gateway,
+    Session,
 };
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::{ffi::OsStrExt, process::ExitStatusExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const HELP: &str = "RemoteAppClient — Windows Remote Desktop and RemoteApp for Linux
 
@@ -20,6 +22,7 @@ Usage:
   remoteapp-client app HOST[:PORT] APP [APP ...] [OPTIONS]
   remoteapp-client app --profile FILE.rdp APP [APP ...] [OPTIONS]
   remoteapp-client open FILE.rdp [FILE.rdp ...] [OPTIONS]
+  remoteapp-client open FILE.rdp [FILE.rdp ...] --native [--keep-alive] [--ca-file FILE]
   remoteapp-client probe HOST[:PORT] [--tls | --mcs | --active] [--ca-file FILE]
   remoteapp-client probe HOST[:PORT] --active [--launch APP | --path EXE] [--args ARGS] ... [--keep-alive]
   remoteapp-client probe HOST[:PORT] --close-window ID [--ca-file FILE]
@@ -45,7 +48,7 @@ Options:
   --help             Show help
   --version          Show version
 
-Native probe options:
+Native options:
   --connect-timeout SECONDS   Deadline for each setup attempt (default 10)
   --response-timeout SECONDS  Deadline for each RAIL launch result (default 10)
   --retries COUNT             Additional transient setup retries (default 2)
@@ -117,15 +120,12 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
     let endpoint = destination
         .to_str()
         .ok_or("host must be valid UTF-8")?
-        .parse::<session::Endpoint>()?
+        .parse::<Endpoint>()?
         .with_default_port(3389);
     let mut depth = ProbeDepth::Negotiation;
-    let mut ca_file = None;
+    let mut native = NativeOptions::default();
     let mut launches = Vec::<Application>::new();
     let mut close_window = None;
-    let mut keep_alive = false;
-    let mut configured_keepalive = false;
-    let mut timing = native_rdp::Timing::default();
     while let Some(option) = args.next() {
         match option.to_str() {
             Some("--tls" | "--mcs" | "--active") if depth != ProbeDepth::Negotiation => {
@@ -134,37 +134,6 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             Some("--tls") => depth = ProbeDepth::Tls,
             Some("--mcs") => depth = ProbeDepth::Mcs,
             Some("--active") => depth = ProbeDepth::Active,
-            Some("--keep-alive") => keep_alive = true,
-            Some(option @ ("--keepalive-idle" | "--keepalive-interval" | "--keepalive-probes")) => {
-                configured_keepalive = true;
-                match option {
-                    "--keepalive-idle" => {
-                        timing.keepalive.idle = probe_number(&mut args, option, 1, 32767)? as u16
-                    }
-                    "--keepalive-interval" => {
-                        timing.keepalive.interval =
-                            probe_number(&mut args, option, 1, 32767)? as u16
-                    }
-                    _ => timing.keepalive.probes = probe_number(&mut args, option, 1, 127)? as u8,
-                }
-            }
-            Some("--connect-timeout") => {
-                timing.connect = std::time::Duration::from_secs(probe_number(
-                    &mut args,
-                    "--connect-timeout",
-                    1,
-                    120,
-                )?);
-            }
-            Some("--response-timeout") => {
-                timing.response = std::time::Duration::from_secs(probe_number(
-                    &mut args,
-                    "--response-timeout",
-                    1,
-                    120,
-                )?);
-            }
-            Some("--retries") => timing.retries = probe_number(&mut args, "--retries", 0, 5)? as u8,
             Some("--close-window") if close_window.is_none() => {
                 let id = args
                     .next()
@@ -179,9 +148,6 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
                     .filter(|id| *id != 0)
                     .ok_or("--close-window expects a nonzero decimal or hex window ID")?,
                 );
-            }
-            Some("--ca-file") if ca_file.is_none() => {
-                ca_file = Some(args.next().ok_or("--ca-file requires a PEM file")?);
             }
             Some(option @ ("--launch" | "--path")) => {
                 let program = args
@@ -212,35 +178,99 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
                 validate_value("--args", &value)?;
                 app.arguments = Some(value);
             }
-            _ => return Err(format!("unexpected probe option {:?}", option)),
+            _ => native.apply(&option, &mut args)?,
         }
     }
-    let ca_file = ca_file.as_ref().map(Path::new);
-    if configured_keepalive && !keep_alive {
-        return Err("TCP keepalive settings require --keep-alive".to_owned());
-    }
     if let Some(id) = close_window {
-        if depth != ProbeDepth::Negotiation || !launches.is_empty() || keep_alive {
+        native.validate()?;
+        if depth != ProbeDepth::Negotiation || !launches.is_empty() || native.keep_alive {
             return Err(
                 "--close-window requires an existing native session and cannot start one"
                     .to_owned(),
             );
         }
-        shared::close_native_window(&endpoint, ca_file, id)?;
+        shared::close_native_window(&endpoint, native.ca_file.as_deref(), id)?;
         println!("Submitted a close request for RAIL window {:#x}.", id);
         return Ok(0);
     }
+    run_native(&endpoint, depth, &launches, &native)
+}
+
+#[derive(Default)]
+struct NativeOptions {
+    ca_file: Option<PathBuf>,
+    keep_alive: bool,
+    configured_keepalive: bool,
+    timing: native_rdp::Timing,
+}
+
+impl NativeOptions {
+    fn apply(
+        &mut self,
+        option: &OsStr,
+        args: &mut impl Iterator<Item = OsString>,
+    ) -> Result<(), String> {
+        match option.to_str() {
+            Some("--keep-alive") => self.keep_alive = true,
+            Some("--ca-file") if self.ca_file.is_none() => {
+                self.ca_file = Some(args.next().ok_or("--ca-file requires a PEM file")?.into());
+            }
+            Some(option @ ("--keepalive-idle" | "--keepalive-interval" | "--keepalive-probes")) => {
+                self.configured_keepalive = true;
+                match option {
+                    "--keepalive-idle" => {
+                        self.timing.keepalive.idle = native_number(args, option, 1, 32767)? as u16
+                    }
+                    "--keepalive-interval" => {
+                        self.timing.keepalive.interval =
+                            native_number(args, option, 1, 32767)? as u16
+                    }
+                    _ => self.timing.keepalive.probes = native_number(args, option, 1, 127)? as u8,
+                }
+            }
+            Some(option @ "--connect-timeout") => {
+                self.timing.connect = Duration::from_secs(native_number(args, option, 1, 120)?);
+            }
+            Some(option @ "--response-timeout") => {
+                self.timing.response = Duration::from_secs(native_number(args, option, 1, 120)?);
+            }
+            Some(option @ "--retries") => {
+                self.timing.retries = native_number(args, option, 0, 5)? as u8;
+            }
+            _ => return Err(format!("unexpected native option {:?}", option)),
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.configured_keepalive && !self.keep_alive {
+            return Err("TCP keepalive settings require --keep-alive".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn run_native(
+    endpoint: &Endpoint,
+    depth: native_rdp::ProbeDepth,
+    launches: &[Application],
+    options: &NativeOptions,
+) -> Result<i32, String> {
+    use native_rdp::ProbeDepth;
+
+    options.validate()?;
+    let ca_file = options.ca_file.as_deref();
     if ca_file.is_some() && depth == ProbeDepth::Negotiation {
         return Err("--ca-file requires --tls, --mcs, or --active".to_owned());
     }
     if !launches.is_empty() && depth != ProbeDepth::Active {
         return Err("--launch and --path require --active".to_owned());
     }
-    if keep_alive && depth != ProbeDepth::Active {
+    if options.keep_alive && depth != ProbeDepth::Active {
         return Err("--keep-alive requires --active".to_owned());
     }
-    if keep_alive {
-        let mut owner = match shared::open_native(&endpoint, ca_file, &launches)? {
+    if options.keep_alive {
+        let mut owner = match shared::open_native(endpoint, ca_file, launches)? {
             shared::SessionAccess::Submitted => {
                 if launches.is_empty() {
                     println!("Native session already held for this endpoint.");
@@ -255,21 +285,21 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             shared::SessionAccess::Leader(owner) => owner,
         };
         let result = native_rdp::probe(
-            &endpoint,
+            endpoint,
             depth,
             ca_file,
             &launches[..launches.len().min(1)],
             Some(&mut owner),
-            &timing,
+            &options.timing,
         );
         owner.finished();
         result
     } else {
-        native_rdp::probe(&endpoint, depth, ca_file, &launches, None, &timing)
+        native_rdp::probe(endpoint, depth, ca_file, launches, None, &options.timing)
     }
 }
 
-fn probe_number(
+fn native_number(
     args: &mut impl Iterator<Item = OsString>,
     option: &str,
     minimum: u64,
@@ -329,7 +359,13 @@ fn open(destination: OsString, args: &[OsString]) -> Result<i32, String> {
         .position(|arg| arg.as_os_str().as_bytes().starts_with(b"-"))
         .unwrap_or(args.len());
     let (additional_paths, options) = args.split_at(first_option);
-    let mut session = rdp::read(Path::new(&destination))?;
+    let path = Path::new(&destination);
+    let mut session = rdp::read(path)?;
+    if let Some((mode, native_options)) = options.split_first() {
+        if mode == "--native" {
+            return open_native_profiles(path, session, additional_paths, native_options);
+        }
+    }
     let mut run_options = apply_options(&mut session, Entry::Open, options)?;
     if !additional_paths.is_empty() && session.app.is_none() {
         return Err("opening multiple files requires RemoteApp profiles".to_owned());
@@ -349,6 +385,64 @@ fn open(destination: OsString, args: &[OsString]) -> Result<i32, String> {
         );
     }
     run_session(&session, &run_options)
+}
+
+fn open_native_profiles(
+    path: &Path,
+    mut session: Session,
+    additional: &[OsString],
+    args: &[OsString],
+) -> Result<i32, String> {
+    let mut options = NativeOptions::default();
+    let mut args = args.iter().cloned();
+    while let Some(option) = args.next() {
+        options.apply(&option, &mut args)?;
+    }
+
+    let mut apps = vec![native_profile_app(path, &mut session)?];
+    for path in additional.iter().map(Path::new) {
+        let mut next = rdp::read(path)?;
+        let app = native_profile_app(path, &mut next)?;
+        if !session.same_connection(&next) {
+            return Err(format!(
+                "{}: server and port must match the first profile",
+                path.display()
+            ));
+        }
+        apps.push(app);
+    }
+
+    run_native(
+        &session.endpoint.with_default_port(3389),
+        native_rdp::ProbeDepth::Active,
+        &apps,
+        &options,
+    )
+}
+
+fn native_profile_app(path: &Path, session: &mut Session) -> Result<Application, String> {
+    let error = |reason: &str| format!("{}: {}", path.display(), reason);
+    if session.gateway.is_some() || session.load_balance_info.is_some() {
+        return Err(error(
+            "native RemoteApp requires a direct connection without RD Gateway or broker routing",
+        ));
+    }
+    if session.user.is_some() || session.domain.is_some() {
+        return Err(error("native RemoteApp currently uses empty credentials; profile contains a username or domain"));
+    }
+    let mut app = session
+        .app
+        .take()
+        .ok_or_else(|| error("expected a RemoteApp profile"))?;
+    let program = &app.program;
+    app.program = if !program.starts_with("||") && program.contains([':', '/', '\\']) {
+        windows_program_path(program)
+    } else {
+        application_program(program)
+    }
+    .map_err(|reason| error(&reason))?;
+    shared::validate(&app).map_err(|reason| error(&reason))?;
+    Ok(app)
 }
 
 fn run_session(session: &Session, options: &Options) -> Result<i32, String> {

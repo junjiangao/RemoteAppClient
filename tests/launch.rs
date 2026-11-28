@@ -222,6 +222,46 @@ fn launches_an_explicit_windows_path_with_separate_arguments() {
 }
 
 #[test]
+fn native_profiles_reject_connection_mismatches_and_unsupported_identity() {
+    let fixture = Fixture::new();
+    let first = fixture.path.join("First App.rdp");
+    let second = fixture.path.join("Second App.rdp");
+    fs::write(
+        &first,
+        "full address:s:rds.example.test\nremoteapplicationprogram:s:C:\\Tools\\app.exe\n",
+    )
+    .unwrap();
+    for (profile, expected) in [
+        (
+            "full address:s:rds.example.test:3391\nremoteapplicationprogram:s:||second\n",
+            "server and port must match the first profile",
+        ),
+        (
+            "full address:s:rds.example.test\nusername:s:alice\nremoteapplicationprogram:s:||second\n",
+            "profile contains a username or domain",
+        ),
+        (
+            "full address:s:rds.example.test\ngatewayhostname:s:gw.example.test\nremoteapplicationprogram:s:||second\n",
+            "RD Gateway or broker routing",
+        ),
+        (
+            "full address:s:rds.example.test\nremoteapplicationprogram:s:C:second.exe\n",
+            "expected a drive-qualified or UNC Windows executable path",
+        ),
+    ] {
+        fs::write(&second, profile).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_remoteapp-client"))
+            .arg("open").arg(&first).arg(&second).arg("--native")
+            .env_remove("DISPLAY")
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{}", error);
+        assert!(error.contains(expected), "{}", error);
+    }
+}
+
+#[test]
 fn rejects_remote_app_profile_missing_the_program() {
     let fixture = Fixture::new();
     let profile = fixture.path.join("broken.rdp");

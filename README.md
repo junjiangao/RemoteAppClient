@@ -46,7 +46,27 @@ remoteapp-client probe rds.example.net --close-window 0x32
 
 持续连接的空闲期独立于握手和单请求时限。TCP 参数在创建会话时生效。队列批次处理完即删除，客户端空闲时等待网络或新任务事件。Windows 服务端的会话时限仍由 RDS 策略决定，服务端报告空闲或活动时限时会显示具体原因。
 
-测试模式可验证服务端的启动回执，以及慢路径或快速路径 Orders Update 中的 RAIL 窗口创建和删除事件。关闭确认以服务端的删除事件为准。开发分支仍需实现 CredSSP、RDS 许可证申请、图形渲染、输入和本地窗口映射。FreeRDP 用于参考和互操作对照。当前开发分支的桌面和应用命令沿用下面的发布版后端。
+默认配置下，完全无回应的空闲 TCP 连接通常约在 60 秒后被内核判定失联。正常回应探测的连接可以持续保持，客户端没有固定的会话到期时间。
+
+测试模式可验证服务端的启动回执，以及慢路径或快速路径 Orders Update 中的 RAIL 窗口创建和删除事件。关闭确认以服务端的删除事件为准。开发分支仍需实现 CredSSP、RDS 许可证申请、图形渲染、输入和本地窗口映射。FreeRDP 用于参考和互操作对照。`connect`、`app` 和普通 `open` 命令使用下面的发布版后端。
+
+### 从 .rdp 文件启动自研 RemoteApp
+
+保存为 `Viewer.rdp`，支持 UTF-8 和带 BOM 的 UTF-16。程序字段直接填写远端路径或 `||发布别名`，参数字段使用 Windows 命令行语法。带空格的参数可以在参数字段中加双引号。
+
+```text
+full address:s:rds.example.net
+remoteapplicationmode:i:1
+remoteapplicationprogram:s:C:\Program Files\Tools\Viewer.exe
+remoteapplicationcmdline:s:"D:\Docs\报告 1.pdf" --mode=preview
+```
+
+```sh
+remoteapp-client open Viewer.rdp --native --keep-alive
+remoteapp-client open Editor.rdp Player.rdp --native --keep-alive
+```
+
+同一条命令的多个文件应指向同一服务器和端口。带 `--keep-alive` 的文件启动可复用相同端点和 CA 配置的 `probe` 或 `open --native` 会话。自研入口目前适用于能用空凭据完成 TLS 和基础 RDS 激活的直连服务端。包含账号、RD Gateway 或连接代理路由的文件可用发布版后端的 `open` 入口。
 
 ## 安装
 
