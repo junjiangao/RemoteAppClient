@@ -5,7 +5,7 @@ mod session;
 mod shared;
 
 use backend::{Backend, Certificate, LogLevel, Performance, RunOptions};
-use session::{validate_value, Application, Gateway, Session};
+use session::{application_program, validate_value, Application, Gateway, Session};
 use std::env;
 use std::ffi::OsString;
 use std::os::unix::{ffi::OsStrExt, process::ExitStatusExt};
@@ -19,6 +19,7 @@ Usage:
   remoteapp-client app --profile FILE.rdp APP [APP ...] [OPTIONS]
   remoteapp-client open FILE.rdp [FILE.rdp ...] [OPTIONS]
   remoteapp-client probe HOST[:PORT] [--tls | --mcs | --active] [--ca-file FILE]
+  remoteapp-client probe HOST[:PORT] --active --launch APP [--args ARGS] ...
   remoteapp-client doctor
 
 Options:
@@ -60,7 +61,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
         None if subcommand.is_none() => print!("{}", HELP),
         Some("--help" | "-h" | "help") => print!("{}", HELP),
         Some("--version" | "-V") => println!("remoteapp-client {}", env!("CARGO_PKG_VERSION")),
-        Some("probe") => probe(args)?,
+        Some("probe") => return probe(args),
         Some("doctor") => {
             if args.next().is_some() {
                 return Err("doctor takes no arguments".to_owned());
@@ -93,13 +94,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
     Ok(0)
 }
 
-fn probe(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
+fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
     use native_rdp::ProbeDepth;
 
     let destination = args.next().ok_or("probe requires HOST[:PORT]")?;
     if destination == "--help" || destination == "-h" {
         print!("{}", HELP);
-        return Ok(());
+        return Ok(0);
     }
     let endpoint = destination
         .to_str()
@@ -108,6 +109,7 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
         .with_default_port(3389);
     let mut depth = ProbeDepth::Negotiation;
     let mut ca_file = None;
+    let mut launches = Vec::<Application>::new();
     while let Some(option) = args.next() {
         match option.to_str() {
             Some("--tls" | "--mcs" | "--active") if depth != ProbeDepth::Negotiation => {
@@ -119,15 +121,44 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
             Some("--ca-file") if ca_file.is_none() => {
                 ca_file = Some(args.next().ok_or("--ca-file requires a PEM file")?);
             }
+            Some("--launch") => {
+                let program = args
+                    .next()
+                    .and_then(|value| value.into_string().ok())
+                    .ok_or("--launch requires a UTF-8 application alias or path")?;
+                launches.push(Application {
+                    program: application_program(&program)?,
+                    arguments: None,
+                    name: None,
+                });
+            }
+            Some("--args") => {
+                let app = launches
+                    .last_mut()
+                    .ok_or("--args requires a preceding --launch")?;
+                if app.arguments.is_some() {
+                    return Err("a launch may have only one --args value".to_owned());
+                }
+                let value = args
+                    .next()
+                    .and_then(|value| value.into_string().ok())
+                    .ok_or("--args requires a UTF-8 value")?;
+                validate_value("--args", &value)?;
+                app.arguments = Some(value);
+            }
             _ => return Err(format!("unexpected probe option {:?}", option)),
         }
     }
     if ca_file.is_some() && depth == ProbeDepth::Negotiation {
         return Err("--ca-file requires --tls, --mcs, or --active".to_owned());
     }
-    let report = native_rdp::probe(&endpoint, depth, ca_file.as_ref().map(Path::new))?;
+    if !launches.is_empty() && depth != ProbeDepth::Active {
+        return Err("--launch requires --active".to_owned());
+    }
+    let (report, code) =
+        native_rdp::probe(&endpoint, depth, ca_file.as_ref().map(Path::new), &launches)?;
     println!("{}", report);
-    Ok(())
+    Ok(code)
 }
 
 fn connect(destination: OsString, args: &[OsString]) -> Result<i32, String> {
@@ -345,17 +376,8 @@ fn apply_options(
                 options.backend.log_dir = Some(Path::new(&directory).to_path_buf());
             }
             program if entry == Entry::App && !program.starts_with('-') => {
-                validate_value("app", program)?;
-                if program.trim().is_empty() || program == "||" {
-                    return Err("expected a nonempty application alias".to_owned());
-                }
-                let program = if program.starts_with("||") || program.contains([':', '/', '\\']) {
-                    program.to_owned()
-                } else {
-                    format!("||{}", program)
-                };
                 options.apps.push(Application {
-                    program,
+                    program: application_program(program)?,
                     arguments: pending_app_args.take(),
                     name: None,
                 });

@@ -1,4 +1,4 @@
-use super::mcs::Joined;
+use super::{mcs::Joined, rail};
 use std::io::{Read, Write};
 use std::net::IpAddr;
 
@@ -11,8 +11,10 @@ pub fn activate(
     stream: &mut (impl Read + Write),
     joined: &Joined,
     local_ip: IpAddr,
+    rail: &mut rail::Client,
 ) -> Result<u32, String> {
-    joined.send_global(stream, &client_info(local_ip))?;
+    let requires_rail = joined.rail_channel.is_some();
+    joined.send_global(stream, &client_info(local_ip, requires_rail))?;
     check_license(&joined.receive_global(stream)?)?;
     let demand = joined.receive_global(stream)?;
     let (kind, source, demand) = share_control(&demand)?;
@@ -26,8 +28,8 @@ pub fn activate(
         return Err("invalid Demand Active capability block length".to_owned());
     }
     let caps = &demand[8 + source_size..8 + source_size + set_size];
-    let bitmap = bitmap_settings(caps)?;
-    let confirm = confirm_active(share_id, bitmap);
+    let bitmap = bitmap_settings(caps, requires_rail)?;
+    let confirm = confirm_active(share_id, bitmap, requires_rail);
     joined.send_global(
         stream,
         &pack_share(CONFIRM_ACTIVE, joined.user_id, &confirm),
@@ -43,7 +45,17 @@ pub fn activate(
     let mut cooperated = false;
     let mut granted = false;
     for _ in 0..32 {
-        let packet = joined.receive_global(stream)?;
+        let (channel, packet) = joined.receive_data(stream)?;
+        if Some(channel) == joined.rail_channel {
+            rail.push_chunk(&packet)?;
+            continue;
+        }
+        if channel != joined.global_channel {
+            return Err(format!(
+                "unexpected MCS channel {} during activation",
+                channel
+            ));
+        }
         let (kind, _, data) = share_control(&packet)?;
         if kind != DATA_PDU || data.len() < 12 || data[..4] != share_id.to_le_bytes() {
             return Err("unexpected share data during RDP finalization".to_owned());
@@ -68,9 +80,12 @@ pub fn activate(
     Err("server did not finish RDP activation".to_owned())
 }
 
-fn client_info(local_ip: IpAddr) -> Vec<u8> {
+fn client_info(local_ip: IpAddr, rail: bool) -> Vec<u8> {
     // SEC_INFO_PKT, CodePage, and INFO_MOUSE | INFO_DISABLECTRLALTDEL | INFO_UNICODE.
     let mut info = vec![0x40, 0, 0, 0, 0, 0, 0, 0, 0x13, 0, 0, 0];
+    if rail {
+        info[9] |= 0x80; // INFO_RAIL
+    }
     // Five empty strings, each with a 16-bit length and a UTF-16 terminator.
     info.extend_from_slice(&[0; 20]);
     let family = if local_ip.is_ipv4() { 2u16 } else { 23u16 };
@@ -113,10 +128,12 @@ fn check_license(packet: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn bitmap_settings(mut caps: &[u8]) -> Result<(u16, u16, u16), String> {
+fn bitmap_settings(mut caps: &[u8], requires_rail: bool) -> Result<(u16, u16, u16), String> {
     let count = usize::from(u16::from_le_bytes([caps[0], caps[1]]));
     caps = &caps[4..];
     let mut bitmap = None;
+    let mut has_rail = false;
+    let mut has_window_list = false;
     for _ in 0..count {
         if caps.len() < 4 {
             return Err("truncated RDP capability header".to_owned());
@@ -135,11 +152,20 @@ fn bitmap_settings(mut caps: &[u8]) -> Result<(u16, u16, u16), String> {
                 u16::from_le_bytes([caps[12], caps[13]]),
                 u16::from_le_bytes([caps[14], caps[15]]),
             ));
+        } else if kind == 23 && size == 8 {
+            has_rail = caps[4] & 1 != 0;
+        } else if kind == 24 && size == 11 {
+            has_window_list = caps[4..8] != [0; 4];
         }
         caps = &caps[size..];
     }
     if !caps.is_empty() {
         return Err("trailing bytes in RDP capabilities".to_owned());
+    }
+    if requires_rail && !(has_rail && has_window_list) {
+        return Err(
+            "server did not advertise Remote Programs and Window List capabilities".to_owned(),
+        );
     }
     bitmap
         .filter(|(bpp, width, height)| {
@@ -180,7 +206,7 @@ fn send_data(
     joined.send_global(stream, &pack_share(DATA_PDU, joined.user_id, &data))
 }
 
-fn confirm_active(share: u32, (bpp, width, height): (u16, u16, u16)) -> Vec<u8> {
+fn confirm_active(share: u32, (bpp, width, height): (u16, u16, u16), rail: bool) -> Vec<u8> {
     let mut caps = Vec::new();
     let mut add = |kind: u16, data: &[u8]| {
         caps.extend_from_slice(&kind.to_le_bytes());
@@ -217,13 +243,18 @@ fn confirm_active(share: u32, (bpp, width, height): (u16, u16, u16)) -> Vec<u8> 
     add(15, &[0; 4]); // no advanced brush support
     add(16, &[0; 48]); // no glyph cache
     add(20, &[0; 4]); // no virtual channel compression
+    if rail {
+        add(23, &1u32.to_le_bytes()); // TS_RAIL_LEVEL_SUPPORTED
+        add(24, &[1, 0, 0, 0, 0, 0, 0]); // Window List, no icon caches
+    }
 
     let mut data = share.to_le_bytes().to_vec();
     data.extend_from_slice(&SERVER_CHANNEL.to_le_bytes());
     data.extend_from_slice(&4u16.to_le_bytes()); // source descriptor size
     data.extend_from_slice(&((caps.len() + 4) as u16).to_le_bytes());
     data.extend_from_slice(b"RAC\0");
-    data.extend_from_slice(&[9, 0, 0, 0]); // capability count and padding
+    let count = if rail { 11 } else { 9 };
+    data.extend_from_slice(&[count, 0, 0, 0]); // capability count and padding
     data.extend(caps);
     data
 }

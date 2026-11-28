@@ -209,3 +209,15 @@ pub fn validate_value(key: &str, value: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+pub fn application_program(program: &str) -> Result<String, String> {
+    validate_value("app", program)?;
+    if program.trim().is_empty() || program == "||" {
+        return Err("expected a nonempty application alias".to_owned());
+    }
+    if program.starts_with("||") || program.contains([':', '/', '\\']) {
+        Ok(program.to_owned())
+    } else {
+        Ok(format!("||{}", program))
+    }
+}

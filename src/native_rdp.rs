@@ -1,8 +1,9 @@
 mod active;
 mod mcs;
+mod rail;
 mod tls;
 
-use crate::session::Endpoint;
+use crate::session::{Application, Endpoint};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
@@ -28,7 +29,8 @@ pub fn probe(
     endpoint: &Endpoint,
     depth: ProbeDepth,
     ca_file: Option<&Path>,
-) -> Result<String, String> {
+    launches: &[Application],
+) -> Result<(String, i32), String> {
     let address = endpoint.address();
     let mut stream = connect_socket(&address)?;
     // CredSSP must complete before MCS on servers using NLA.
@@ -41,7 +43,10 @@ pub fn probe(
         .map_err(|err| format!("RDP negotiation with {}: {}", address, err))?;
     let result = format!("{} selected {}.", address, protocol_name(selected));
     if depth == ProbeDepth::Negotiation {
-        return Ok(format!("{} Probe stopped before authentication.", result));
+        return Ok((
+            format!("{} Probe stopped before authentication.", result),
+            0,
+        ));
     }
     if selected == PROTOCOL_RDP {
         return Err(format!("{} This probe requires TLS.", result));
@@ -53,24 +58,40 @@ pub fn probe(
     let mut stream = tls::Stream::connect(stream, endpoint.host(), ca_file)
         .map_err(|err| format!("TLS with {}: {}", address, err))?;
     if depth == ProbeDepth::Tls {
-        return Ok(format!(
-            "{} TLS established and server identity verified.",
-            result
+        return Ok((
+            format!("{} TLS established and server identity verified.", result),
+            0,
         ));
     }
 
-    let joined = mcs::connect(&mut stream, selected)
+    let joined = mcs::connect(&mut stream, selected, !launches.is_empty())
         .map_err(|err| format!("MCS with {}: {}", address, err))?;
     let result = format!(
         "{} TLS verified. MCS joined user channel {} and global channel {}.",
         result, joined.user_id, joined.global_channel,
     );
     if depth == ProbeDepth::Mcs {
-        return Ok(result);
+        return Ok((result, 0));
     }
-    let share_id = active::activate(&mut stream, &joined, local_address.ip())
+    let mut rail = rail::Client::default();
+    let share_id = active::activate(&mut stream, &joined, local_address.ip(), &mut rail)
         .map_err(|err| format!("RDP activation with {}: {}", address, err))?;
-    Ok(format!("{} RDP share {:#x} activated.", result, share_id))
+    let mut report = format!("{} RDP share {:#x} activated.", result, share_id);
+    let mut code = 0;
+    if let Some(channel) = joined.rail_channel {
+        rail.handshake(&mut stream, &joined, channel)?;
+        for app in launches {
+            let (result, raw) = rail.execute(&mut stream, &joined, channel, app)?;
+            report.push_str(&format!(
+                "\nRAIL {} result={:#x} raw={:#x}",
+                app.program, result, raw
+            ));
+            if result != 0 {
+                code = 1;
+            }
+        }
+    }
+    Ok((report, code))
 }
 
 fn connect_socket(address: &str) -> Result<TcpStream, String> {

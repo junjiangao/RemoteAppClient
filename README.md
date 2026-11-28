@@ -10,6 +10,7 @@
 remoteapp-client probe rds.example.net
 remoteapp-client probe rds.example.net --tls --ca-file ./rdp-ca.pem
 remoteapp-client probe rds.example.net --active
+remoteapp-client probe rds.example.net --active --launch calc --launch notepad --args 'C:\Notes.txt'
 ```
 
 | 选项 | 测试范围 |
@@ -18,9 +19,10 @@ remoteapp-client probe rds.example.net --active
 | `--tls` | TLS 1.2 或更新版本，校验证书信任链和服务器 DNS 名称或 IP 地址。支持选择 CredSSP 的服务器，完成 TLS 握手后结束。 |
 | `--mcs` | 在允许 TLS 登录的服务器上交换 MCS/GCC 基础设置，加入用户通道和全局通道。 |
 | `--active` | 在允许 TLS 登录、直接返回 `STATUS_VALID_CLIENT` 的服务器上完成基础能力交换和会话激活。该测试以空凭据交换客户端设置。 |
+| `--launch APP` | 配合 `--active` 测试 RAIL 应用启动请求。可重复指定应用，`--args` 绑定前一个应用。输出每个请求的服务端返回码，收到结果后关闭测试连接。 |
 | `--ca-file FILE` | 为 `--tls`、`--mcs` 或 `--active` 使用指定的 PEM CA 证书文件。默认使用系统 CA。 |
 
-开发分支仍需实现 CredSSP、RDS 许可证申请、显示与输入，以及 RAIL。FreeRDP 用于参考和互操作对照。当前开发分支的桌面和应用命令沿用下面的发布版后端。
+开发分支仍需实现 CredSSP、RDS 许可证申请、显示与输入、RAIL 窗口管理和跨命令追加启动。FreeRDP 用于参考和互操作对照。当前开发分支的桌面和应用命令沿用下面的发布版后端。
 
 ## 安装
 

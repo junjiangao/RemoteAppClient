@@ -7,11 +7,16 @@ const T124_OID: [u8; 7] = [0, 5, 0, 0x14, 0x7c, 0, 1];
 pub struct Joined {
     pub user_id: u16,
     pub global_channel: u16,
+    pub rail_channel: Option<u16>,
 }
 
-pub fn connect(stream: &mut (impl Read + Write), security_protocol: u32) -> Result<Joined, String> {
-    send(stream, &connect_initial(security_protocol))?;
-    let global_channel = read_connect_response(&receive(stream)?)?;
+pub fn connect(
+    stream: &mut (impl Read + Write),
+    security_protocol: u32,
+    rail: bool,
+) -> Result<Joined, String> {
+    send(stream, &connect_initial(security_protocol, rail))?;
+    let (global_channel, rail_channel) = read_connect_response(&receive(stream)?, rail)?;
 
     // Erect Domain Request with zero subHeight and subInterval, then Attach User Request.
     send(stream, &[0x04, 1, 0, 1, 0])?;
@@ -24,10 +29,10 @@ pub fn connect(stream: &mut (impl Read + Write), security_protocol: u32) -> Resu
     let user_id = u16::from_be_bytes(initiator)
         .checked_add(BASE_CHANNEL)
         .ok_or("invalid MCS user ID")?;
-    if user_id == global_channel {
-        return Err("MCS assigned identical user and global channel IDs".to_owned());
+    if user_id == global_channel || rail_channel == Some(user_id) {
+        return Err("MCS assigned duplicate channel IDs".to_owned());
     }
-    for channel in [user_id, global_channel] {
+    for channel in [user_id, global_channel].into_iter().chain(rail_channel) {
         let [high, low] = channel.to_be_bytes();
         send(stream, &[0x38, initiator[0], initiator[1], high, low])?;
         let expected = [0x3e, 0, initiator[0], initiator[1], high, low, high, low];
@@ -41,10 +46,11 @@ pub fn connect(stream: &mut (impl Read + Write), security_protocol: u32) -> Resu
     Ok(Joined {
         user_id,
         global_channel,
+        rail_channel,
     })
 }
 
-fn connect_initial(security_protocol: u32) -> Vec<u8> {
+fn connect_initial(security_protocol: u32, rail: bool) -> Vec<u8> {
     // [MS-RDPBCGR] 2.2.1.3.2: client core data through serverSelectedProtocol.
     let mut core = Vec::new();
     core.extend_from_slice(&0x0008_0004u32.to_le_bytes()); // RDP 5.0 through 8.1
@@ -70,7 +76,12 @@ fn connect_initial(security_protocol: u32) -> Vec<u8> {
 
     let mut client_data = gcc_block(0xc001, &core);
     client_data.extend(gcc_block(0xc002, &[0; 8])); // encryption provided by TLS
-    client_data.extend(gcc_block(0xc003, &[0; 4])); // zero static virtual channels
+    let mut channels = u32::from(rail).to_le_bytes().to_vec();
+    if rail {
+        channels.extend_from_slice(b"rail\0\0\0\0");
+        channels.extend_from_slice(&0x8000_0000u32.to_le_bytes()); // initialized, no compression
+    }
+    client_data.extend(gcc_block(0xc003, &channels));
 
     let mut gcc = T124_OID.to_vec();
     // PER ConferenceCreateRequest with one H.221 nonstandard user data set.
@@ -105,7 +116,7 @@ fn connect_initial(security_protocol: u32) -> Vec<u8> {
     message
 }
 
-fn read_connect_response(message: &[u8]) -> Result<u16, String> {
+fn read_connect_response(message: &[u8], rail: bool) -> Result<(u16, Option<u16>), String> {
     let mut message = message;
     let mut body = take_ber(&mut message, &[0x7f, 0x66])?;
     if !message.is_empty() {
@@ -138,6 +149,7 @@ fn read_connect_response(message: &[u8]) -> Result<u16, String> {
         return Err("trailing bytes after GCC response".to_owned());
     }
     let mut global_channel = None;
+    let mut rail_channel = None;
     let mut has_core = false;
     let mut has_security = false;
     while !blocks.is_empty() {
@@ -150,8 +162,20 @@ fn read_connect_response(message: &[u8]) -> Result<u16, String> {
         match kind {
             0x0c01 if !has_core && data.len() >= 4 => has_core = true,
             0x0c02 if !has_security && data == [0; 8] => has_security = true,
-            0x0c03 if global_channel.is_none() && data.len() == 4 && data[2..] == [0, 0] => {
-                global_channel = Some(u16::from_le_bytes([data[0], data[1]]));
+            0x0c03 if global_channel.is_none() => {
+                let expected = if rail { 8 } else { 4 };
+                if data.len() != expected || data[2..4] != [u8::from(rail), 0] {
+                    return Err("GCC response did not assign the requested channels".to_owned());
+                }
+                let global = u16::from_le_bytes([data[0], data[1]]);
+                global_channel = Some(global);
+                if rail {
+                    let channel = u16::from_le_bytes([data[4], data[5]]);
+                    if channel < BASE_CHANNEL || channel == global {
+                        return Err("GCC assigned an invalid RAIL channel ID".to_owned());
+                    }
+                    rail_channel = Some(channel);
+                }
             }
             0x0c01..=0x0c03 => {
                 return Err(format!("invalid or duplicate GCC server block {:#x}", kind))
@@ -162,9 +186,10 @@ fn read_connect_response(message: &[u8]) -> Result<u16, String> {
     if !has_core || !has_security {
         return Err("GCC response omitted its core or TLS security block".to_owned());
     }
-    global_channel
+    let global = global_channel
         .filter(|id| *id >= BASE_CHANNEL)
-        .ok_or_else(|| "GCC response omitted a valid global channel".to_owned())
+        .ok_or_else(|| "GCC response omitted a valid global channel".to_owned())?;
+    Ok((global, rail_channel))
 }
 
 fn gcc_block(kind: u16, body: &[u8]) -> Vec<u8> {
@@ -267,12 +292,21 @@ fn receive(stream: &mut impl Read) -> Result<Vec<u8>, String> {
 
 impl Joined {
     pub fn send_global(&self, stream: &mut impl Write, body: &[u8]) -> Result<(), String> {
+        self.send_data(stream, self.global_channel, body)
+    }
+
+    pub fn send_data(
+        &self,
+        stream: &mut impl Write,
+        channel: u16,
+        body: &[u8],
+    ) -> Result<(), String> {
         if body.len() > 0x7fff {
             return Err("MCS Send Data Request requires segmentation".to_owned());
         }
         let mut message = vec![0x64];
         message.extend_from_slice(&(self.user_id - BASE_CHANNEL).to_be_bytes());
-        message.extend_from_slice(&self.global_channel.to_be_bytes());
+        message.extend_from_slice(&channel.to_be_bytes());
         message.push(0x70); // high priority, complete PDU
         put_per_length(&mut message, body.len());
         message.extend_from_slice(body);
@@ -280,21 +314,27 @@ impl Joined {
     }
 
     pub fn receive_global(&self, stream: &mut impl Read) -> Result<Vec<u8>, String> {
+        let (channel, payload) = self.receive_data(stream)?;
+        if channel != self.global_channel {
+            return Err("expected an MCS Send Data Indication on the global channel".to_owned());
+        }
+        Ok(payload)
+    }
+
+    pub fn receive_data(&self, stream: &mut impl Read) -> Result<(u16, Vec<u8>), String> {
         let message = receive(stream)?;
         let mut remaining = message.as_slice();
         let header = take(&mut remaining, 6)?;
-        if header[0] != 0x68
-            || header[3..5] != self.global_channel.to_be_bytes()
-            || header[5] & 0x30 != 0x30
-        {
-            return Err(
-                "expected an unsegmented MCS Send Data Indication on the global channel".to_owned(),
-            );
+        if header[0] != 0x68 || header[5] & 0x30 != 0x30 {
+            return Err("expected an unsegmented MCS Send Data Indication".to_owned());
         }
         let length = per_length(&mut remaining)?;
         if remaining.len() != length {
             return Err("invalid MCS Send Data Indication length".to_owned());
         }
-        Ok(remaining.to_vec())
+        Ok((
+            u16::from_be_bytes([header[3], header[4]]),
+            remaining.to_vec(),
+        ))
     }
 }
