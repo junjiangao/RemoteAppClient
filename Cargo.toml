@@ -3,6 +3,6 @@ name = "remoteapp-client"
 version = "0.4.0"
 edition = "2021"
 rust-version = "1.63"
-description = "Linux client for Windows Remote Desktop and RemoteApp using FreeRDP"
+description = "Linux client for Windows Remote Desktop and RemoteApp"
 
 [dependencies]

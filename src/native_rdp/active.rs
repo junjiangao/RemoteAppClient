@@ -1,14 +1,16 @@
-use super::{invalid, ClientSettings};
 use super::{
+    graphics::{Graphics, MAX_FAST_UPDATE},
     mcs::{Incoming, Joined},
     rail,
 };
+use super::{invalid, ClientSettings};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
 
 const SERVER_CHANNEL: u16 = 1002;
 const DEMAND_ACTIVE: u16 = 0x11;
 const CONFIRM_ACTIVE: u16 = 0x13;
+const DEACTIVATE_ALL: u16 = 0x16;
 const DATA_PDU: u16 = 0x17;
 
 pub struct Display {
@@ -24,7 +26,8 @@ pub fn activate(
     local_ip: IpAddr,
     rail: &mut rail::Client,
     settings: &ClientSettings,
-) -> io::Result<Display> {
+    desktop: bool,
+) -> io::Result<(Display, Option<Graphics>)> {
     let requires_rail = joined.rail_channel.is_some();
     joined.send_global(
         stream,
@@ -43,8 +46,20 @@ pub fn activate(
         return Err(invalid("invalid Demand Active capability block length"));
     }
     let caps = &demand[8 + source_size..8 + source_size + set_size];
-    let bitmap = bitmap_settings(caps, requires_rail)?;
-    let confirm = confirm_active(share_id, bitmap, requires_rail, settings.keyboard_layout);
+    let caps = capabilities(caps, requires_rail)?;
+    let (bpp, width, height) = caps.bitmap;
+    let mut graphics = if desktop {
+        Some(Graphics::new(width, height, bpp)?)
+    } else {
+        None
+    };
+    let confirm = confirm_active(
+        share_id,
+        caps.bitmap,
+        requires_rail,
+        settings.keyboard_layout,
+        desktop,
+    );
     joined.send_global(
         stream,
         &pack_share(CONFIRM_ACTIVE, joined.user_id, &confirm),
@@ -66,8 +81,12 @@ pub fn activate(
                 rail.fast_path(&update)?;
                 continue;
             }
-            Incoming::FastPath(_) => {
-                return Err(invalid("unexpected fast-path update during activation"))
+            Incoming::FastPath(update) => {
+                graphics
+                    .as_mut()
+                    .ok_or_else(|| invalid("unexpected fast-path update during activation"))?
+                    .fast_path(&update)?;
+                continue;
             }
         };
         if Some(channel) == joined.rail_channel {
@@ -91,17 +110,31 @@ pub fn activate(
         }
         let body = &data[12..];
         match data[8] {
+            2 if desktop => {
+                if let Some(graphics) = &mut graphics {
+                    graphics.slow_path(body)?;
+                }
+            }
             31 if body.starts_with(&[1, 0]) && body.len() == 4 => synchronized = true,
             20 if body.starts_with(&[4, 0]) && body.len() == 8 => cooperated = true,
             20 if body.starts_with(&[2, 0]) && body.len() == 8 => granted = true,
             40 if body.len() >= 8 && synchronized && cooperated && granted => {
-                let (bpp, width, height) = bitmap;
-                return Ok(Display {
-                    share_id,
-                    width,
-                    height,
-                    bpp,
-                });
+                if desktop && caps.refresh_rect {
+                    let mut refresh = vec![1, 0, 0, 0];
+                    for value in [0, 0, width - 1, height - 1] {
+                        refresh.extend_from_slice(&value.to_le_bytes());
+                    }
+                    send_data(stream, joined, share_id, 33, &refresh)?;
+                }
+                return Ok((
+                    Display {
+                        share_id,
+                        width,
+                        height,
+                        bpp,
+                    },
+                    graphics,
+                ));
             }
             47 => server_error(body)?,
             20 | 31 | 40 => return Err(invalid("invalid RDP finalization sequence or PDU")),
@@ -109,6 +142,38 @@ pub fn activate(
         }
     }
     Err(invalid("server did not finish RDP activation"))
+}
+
+pub fn update_desktop(mut packet: &[u8], share_id: u32, graphics: &mut Graphics) -> io::Result<()> {
+    while !packet.is_empty() {
+        if packet.len() < 6 {
+            return Err(invalid("truncated desktop Share Control header"));
+        }
+        let length = usize::from(u16::from_le_bytes([packet[0], packet[1]]));
+        if !(6..=packet.len()).contains(&length) {
+            return Err(invalid("invalid desktop Share Control length"));
+        }
+        let (_, remaining) = packet.split_at(length);
+        let (kind, _, data) = share_control(&packet[..length])?;
+        packet = remaining;
+        match kind {
+            DEACTIVATE_ALL | DEMAND_ACTIVE => {
+                return Err(invalid("desktop reactivation is not supported"))
+            }
+            DATA_PDU => {
+                if data.len() < 12 || data[..4] != share_id.to_le_bytes() || data[9] != 0 {
+                    return Err(invalid("invalid or bulk-compressed desktop Share Data PDU"));
+                }
+                match data[8] {
+                    2 => graphics.slow_path(&data[12..])?,
+                    47 => server_error(&data[12..])?,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub fn check_server_error(packet: &[u8]) -> io::Result<()> {
@@ -207,10 +272,16 @@ fn check_license(packet: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn bitmap_settings(mut caps: &[u8], requires_rail: bool) -> io::Result<(u16, u16, u16)> {
+struct ServerCapabilities {
+    bitmap: (u16, u16, u16),
+    refresh_rect: bool,
+}
+
+fn capabilities(mut caps: &[u8], requires_rail: bool) -> io::Result<ServerCapabilities> {
     let count = usize::from(u16::from_le_bytes([caps[0], caps[1]]));
     caps = &caps[4..];
     let mut bitmap = None;
+    let mut refresh_rect = false;
     let mut has_rail = false;
     let mut has_window_list = false;
     for _ in 0..count {
@@ -222,7 +293,9 @@ fn bitmap_settings(mut caps: &[u8], requires_rail: bool) -> io::Result<(u16, u16
         if !(4..=caps.len()).contains(&size) {
             return Err(invalid("invalid RDP capability length"));
         }
-        if kind == 2 {
+        if kind == 1 && size == 24 {
+            refresh_rect = caps[22] == 1;
+        } else if kind == 2 {
             if bitmap.is_some() || size != 28 {
                 return Err(invalid("invalid or duplicate RDP Bitmap capability"));
             }
@@ -249,6 +322,10 @@ fn bitmap_settings(mut caps: &[u8], requires_rail: bool) -> io::Result<(u16, u16
     bitmap
         .filter(|(bpp, width, height)| {
             matches!(bpp, 8 | 15 | 16 | 24 | 32) && *width > 0 && *height > 0
+        })
+        .map(|bitmap| ServerCapabilities {
+            bitmap,
+            refresh_rect,
         })
         .ok_or_else(|| invalid("Demand Active omitted valid RDP bitmap settings"))
 }
@@ -290,6 +367,7 @@ fn confirm_active(
     (bpp, width, height): (u16, u16, u16),
     rail: bool,
     keyboard_layout: u32,
+    desktop: bool,
 ) -> Vec<u8> {
     let mut caps = Vec::new();
     let mut add = |kind: u16, data: &[u8]| {
@@ -300,8 +378,11 @@ fn confirm_active(
     let mut general = [0; 20];
     general[0] = 4; // OSMAJORTYPE_UNIX
     general[5] = 2; // TS_CAPS_PROTOCOLVERSION
-    if rail {
+    if rail || desktop {
         general[10] = 1; // FASTPATH_OUTPUT_SUPPORTED
+    }
+    if desktop {
+        general[11] = 4; // NO_BITMAP_COMPRESSION_HDR
     }
     add(1, &general);
 
@@ -311,6 +392,9 @@ fn confirm_active(
         .zip([bpp, 1, 1, 1, width, height, 0, 0, 1, 0, 1, 0])
     {
         field.copy_from_slice(&value.to_le_bytes());
+    }
+    if desktop {
+        bitmap[19] = 0x08; // DRAW_ALLOW_SKIP_ALPHA
     }
     add(2, &bitmap);
 
@@ -334,13 +418,16 @@ fn confirm_active(
         add(23, &1u32.to_le_bytes()); // TS_RAIL_LEVEL_SUPPORTED
         add(24, &[1, 0, 0, 0, 0, 0, 0]); // Window List, no icon caches
     }
+    if desktop {
+        add(26, &MAX_FAST_UPDATE.to_le_bytes());
+    }
 
     let mut data = share.to_le_bytes().to_vec();
     data.extend_from_slice(&SERVER_CHANNEL.to_le_bytes());
     data.extend_from_slice(&4u16.to_le_bytes()); // source descriptor size
     data.extend_from_slice(&((caps.len() + 4) as u16).to_le_bytes());
     data.extend_from_slice(b"RAC\0");
-    let count = if rail { 11 } else { 9 };
+    let count = 9 + 2 * u8::from(rail) + u8::from(desktop);
     data.extend_from_slice(&[count, 0, 0, 0]); // capability count and padding
     data.extend(caps);
     data

@@ -1,4 +1,4 @@
-use super::invalid;
+use super::{fast_path, invalid};
 use std::collections::BTreeMap;
 use std::io;
 
@@ -35,27 +35,13 @@ impl Windows {
 
     pub fn receive_fast_path(&mut self, mut packet: &[u8]) -> io::Result<()> {
         while !packet.is_empty() {
-            let header = packet[0];
-            let compression = header >> 6;
-            if !matches!(compression, 0 | 2) {
-                return Err(invalid("invalid fast-path compression field"));
-            }
-            let offset = if compression == 2 { 2 } else { 1 };
-            if packet.len() < offset + 2 {
-                return Err(invalid("truncated fast-path update header"));
-            }
-            let size = usize::from(u16::from_le_bytes([packet[offset], packet[offset + 1]]));
-            let end = offset + 2 + size;
-            if end > packet.len() {
-                return Err(invalid("invalid fast-path update length"));
-            }
-            if header & 0x0f == 0 {
-                if compression == 2 && packet[1] & 0x20 != 0 {
+            let update = fast_path::take(&mut packet)?;
+            if update.kind == 0 {
+                if update.compressed {
                     return Err(invalid("unexpected compressed fast-path orders"));
                 }
-                self.receive_order_fragment((header >> 4) & 3, &packet[offset + 2..end])?;
+                self.receive_order_fragment(update.fragment, update.data)?;
             }
-            packet = &packet[end..];
         }
         Ok(())
     }

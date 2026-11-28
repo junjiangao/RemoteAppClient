@@ -2,6 +2,19 @@
 
 RemoteAppClient 面向 Linux 上的 Windows 远程桌面和 RemoteApp。主分支开发自研 Rust RDP 栈，目标是完全接管连接、认证、显示和输入。上一版 FreeRDP 实现保存在 [legacy-freerdp](https://github.com/junjiangao/RemoteAppClient/tree/legacy-freerdp)。
 
+## 自研桌面画面预览
+
+```sh
+remoteapp-client connect rds.example.net --native --user 'CONTOSO\alice' \
+  --ca-file ./rdp-ca.pem --size 1280x800 --bpp 32
+```
+
+预览使用 X11 或 XWayland，需要有效的 `DISPLAY` 和 `libX11.so.6`（Debian 的 `libx11-6`）。服务器证书由系统信任库验证，内部 CA 可通过 `--ca-file` 提供。指定账号后在终端输入密码，也可用 `--password-stdin`。使用窗口管理器关闭预览窗口即可断开连接。
+
+渲染器支持 15、16、24 和 32 位色的位图更新，包含慢路径、快速路径分片、Interleaved RLE 和 32 位无损平面压缩。客户端将位图合成到帧缓冲，只提交网络更新影响的矩形。窗口再次显露时从本地帧缓冲重绘。服务端支持刷新请求时，客户端在激活后请求整个桌面的初始画面。位图格式见 [MS-RDPBCGR Bitmap Data](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/84a3d4d2-5523-4e49-9a48-33952c559485)。
+
+当前预览支持基础位图更新。键鼠输入、绘图 Orders、RDPEGFX、桌面动态调整大小和各 RemoteApp 窗口的独立渲染仍在开发。用于预览的服务端须提供基础位图输出，并直接返回 `STATUS_VALID_CLIENT`。
+
 ## 自研 RDP 连接测试
 
 `probe` 命令直接连到服务器，按微软 [MS-RDPBCGR](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/023f1e69-cfe8-4ee6-9ee0-7e759fb4e4ee) 规范执行连接测试。默认端口为 3389。此命令可在没有 FreeRDP 和图形环境的系统上运行。
@@ -72,7 +85,7 @@ remoteapp-client probe rds.example.net --close-window 0x32 --user 'CONTOSO\alice
 
 默认配置下，完全无回应的空闲 TCP 连接通常约在 60 秒后被内核判定失联。正常回应探测的连接可以持续保持，客户端没有固定的会话到期时间。
 
-测试模式可验证服务端的启动回执，以及慢路径或快速路径 Orders Update 中的 RAIL 窗口创建和删除事件。关闭确认以服务端的删除事件为准。自研直连使用 OpenSSL 提供 TLS 和密码学原语，RDP、CredSSP 与 NTLMv2 协议由 Rust 实现。RDS 许可证申请、RD Gateway、图形渲染、输入和本地窗口映射仍在开发中。`connect`、`app` 和普通 `open` 暂使用兼容后端。
+测试模式可验证服务端的启动回执，以及慢路径或快速路径 Orders Update 中的 RAIL 窗口创建和删除事件。关闭确认以服务端的删除事件为准。自研直连使用 OpenSSL 提供 TLS 和密码学原语，RDP、CredSSP 与 NTLMv2 协议由 Rust 实现。RDS 许可证申请、RD Gateway、输入和 RemoteApp 本地窗口映射仍在开发中。默认的 `connect`、`app` 和普通 `open` 使用兼容后端。
 
 ### 从 .rdp 文件启动自研 RemoteApp
 

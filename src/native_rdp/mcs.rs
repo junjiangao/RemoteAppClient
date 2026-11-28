@@ -15,6 +15,11 @@ pub enum Incoming {
     FastPath(Vec<u8>),
 }
 
+pub fn disconnect(stream: &mut impl Write) -> io::Result<()> {
+    // DisconnectProviderUltimatum, rn-user-requested (3).
+    send(stream, &[0x21, 0x80])
+}
+
 pub fn connect(
     stream: &mut (impl Read + Write),
     security_protocol: u32,

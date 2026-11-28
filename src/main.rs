@@ -20,6 +20,7 @@ const HELP: &str = "RemoteAppClient — Windows Remote Desktop and RemoteApp for
 
 Usage:
   remoteapp-client connect HOST[:PORT] [OPTIONS]
+  remoteapp-client connect HOST[:PORT] --native [NATIVE OPTIONS]
   remoteapp-client app HOST[:PORT] APP [APP ...] [OPTIONS]
   remoteapp-client app --profile FILE.rdp APP [APP ...] [OPTIONS]
   remoteapp-client open FILE.rdp [FILE.rdp ...] [OPTIONS]
@@ -66,9 +67,9 @@ Native options:
   --launch APP, --app APP     Launch a published app or a Windows program
   --args ARGS, --app-args ARGS  Windows command line for the preceding app
   --workdir DIR, --app-workdir DIR  Windows working directory for the preceding app
-  --keep-alive                Hold the native session for later launches
+  --keep-alive                Enable TCP keepalive (hold the session for later launches in probe mode)
   --connect-timeout SECONDS   Deadline for each setup attempt (default 10)
-  --response-timeout SECONDS  Deadline for each RAIL launch result (default 10)
+  --response-timeout SECONDS  Deadline for a desktop update or RAIL launch result (default 10)
   --retries COUNT             Additional transient setup retries (default 2)
   --keepalive-idle SECONDS    TCP idle time before probes (default 30)
   --keepalive-interval SECONDS  Time between TCP probes (default 10)
@@ -236,6 +237,14 @@ struct NativeOptions {
 }
 
 impl NativeOptions {
+    fn setup(&self) -> native_rdp::Setup<'_> {
+        native_rdp::Setup {
+            ca_file: self.ca_file.as_deref(),
+            timing: &self.timing,
+            client: &self.client,
+        }
+    }
+
     fn apply(
         &mut self,
         option: &OsStr,
@@ -372,11 +381,7 @@ fn run_native(
     if options.performance_options && depth != ProbeDepth::Active {
         return Err("native performance options require --active".to_owned());
     }
-    let setup = native_rdp::Setup {
-        ca_file,
-        timing: &options.timing,
-        client: &options.client,
-    };
+    let setup = options.setup();
     if options.keep_alive {
         let mut owner = match shared::open_native(
             endpoint,
@@ -450,10 +455,40 @@ fn native_number(
 fn connect(destination: OsString, args: &[OsString]) -> Result<i32, String> {
     let endpoint = destination
         .to_str()
-        .ok_or_else(|| "host must be valid UTF-8".to_owned())?;
-    let mut session = Session::new(endpoint.parse()?);
+        .ok_or_else(|| "host must be valid UTF-8".to_owned())?
+        .parse::<Endpoint>()?;
+    if let Some((mode, args)) = args.split_first() {
+        if mode == "--native" {
+            return view_desktop(&endpoint.with_default_port(3389), args);
+        }
+    }
+    let mut session = Session::new(endpoint);
     let options = apply_options(&mut session, Entry::Connect, args)?;
     run_apps(session, options)
+}
+
+fn view_desktop(endpoint: &Endpoint, args: &[OsString]) -> Result<i32, String> {
+    let mut options = NativeOptions::default();
+    let mut args = args.iter().cloned();
+    while let Some(option) = args.next() {
+        options.apply(&option, &mut args)?;
+    }
+    options.validate()?;
+    if options.client.bpp == 8 {
+        return Err("native desktop rendering requires --bpp 15, 16, 24, or 32".to_owned());
+    }
+    let account = options.account(None, None)?;
+    if account.is_none() && options.password_stdin {
+        return Err("--password-stdin requires a username".to_owned());
+    }
+    require_display()?;
+    let password = options.password(account.as_ref())?;
+    native_rdp::view(
+        endpoint,
+        &options.setup(),
+        options.keep_alive,
+        account.as_ref().zip(password),
+    )
 }
 
 fn launch_apps(destination: OsString, args: &[OsString]) -> Result<i32, String> {

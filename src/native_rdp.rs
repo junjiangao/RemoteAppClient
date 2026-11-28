@@ -1,11 +1,15 @@
 mod active;
 mod auth;
+mod bitmap;
+mod fast_path;
+mod graphics;
 mod mcs;
 mod rail;
 mod settings;
 mod tls;
 mod transport;
 mod windows;
+mod x11;
 
 use crate::session::{Application, Endpoint};
 use crate::shared::{self, NativeRequest, Owner};
@@ -55,6 +59,13 @@ pub struct Setup<'a> {
     pub client: &'a ClientSettings,
 }
 
+#[derive(Clone, Copy)]
+enum Mode {
+    Probe(ProbeDepth),
+    RemoteApp,
+    Desktop,
+}
+
 enum Established {
     Report(String),
     Rail {
@@ -63,6 +74,13 @@ enum Established {
         joined: mcs::Joined,
         rail: rail::Client,
         channel: u16,
+    },
+    Desktop {
+        report: String,
+        stream: tls::Stream,
+        joined: mcs::Joined,
+        share_id: u32,
+        graphics: Box<graphics::Graphics>,
     },
 }
 
@@ -77,50 +95,25 @@ pub fn probe(
     for app in launches {
         shared::validate(app)?;
     }
-    let address = endpoint.address();
     let timing = setup.timing;
-    // Retry only while a new session has no Execute requests on the wire.
-    let mut attempt = 0;
-    let connection = loop {
-        match establish(
-            endpoint,
-            depth,
-            setup,
-            !launches.is_empty() || owner.is_some(),
-            owner.as_ref().map(|_| timing.keepalive),
-            Deadline::after(timing.connect),
-            login
-                .as_ref()
-                .map(|(account, password)| (*account, password)),
-        ) {
-            Ok(connection) => break connection,
-            Err(error) if transient(&error) && attempt < timing.retries => {
-                let delay = Duration::from_millis((250 << attempt).min(2000));
-                attempt += 1;
-                eprintln!(
-                    "{}: {}. Retry {}/{} in {} ms.",
-                    address,
-                    error,
-                    attempt,
-                    timing.retries,
-                    delay.as_millis()
-                );
-                thread::sleep(delay);
-            }
-            Err(error) => {
-                for app in launches {
-                    eprintln!("RAIL {} not sent (session setup failed)", app.program);
-                }
-                return Err(format!(
-                    "{}: {} ({} attempt(s))",
-                    address,
-                    error,
-                    attempt + 1
-                ));
-            }
-        }
+    let mode = if launches.is_empty() && owner.is_none() {
+        Mode::Probe(depth)
+    } else {
+        Mode::RemoteApp
     };
-    drop(login);
+    let connection = connect(
+        endpoint,
+        mode,
+        setup,
+        owner.as_ref().map(|_| timing.keepalive),
+        login,
+    )
+    .map_err(|error| {
+        for app in launches {
+            eprintln!("RAIL {} not sent (session setup failed)", app.program);
+        }
+        error
+    })?;
 
     match connection {
         Established::Report(report) => {
@@ -167,18 +160,128 @@ pub fn probe(
             }
             Ok(i32::from(rejected))
         }
+        Established::Desktop { .. } => Err("unexpected desktop session in probe mode".to_owned()),
+    }
+}
+
+pub fn view(
+    endpoint: &Endpoint,
+    setup: &Setup<'_>,
+    keepalive: bool,
+    login: Option<(&Account, Password)>,
+) -> Result<i32, String> {
+    let display = x11::Connection::open().map_err(|error| error.to_string())?;
+    let (report, mut stream, joined, share_id, mut graphics) = match connect(
+        endpoint,
+        Mode::Desktop,
+        setup,
+        keepalive.then_some(setup.timing.keepalive),
+        login,
+    )? {
+        Established::Desktop {
+            report,
+            stream,
+            joined,
+            share_id,
+            graphics,
+        } => (report, stream, joined, share_id, graphics),
+        _ => return Err("desktop session did not activate".to_owned()),
+    };
+    let title = format!("RemoteAppClient - {}", endpoint.address());
+    let mut window = display
+        .window(graphics.bounds, &title)
+        .map_err(|error| error.to_string())?;
+    println!("{}", report);
+
+    while window.process_events(&graphics.pixels) {
+        if let Some(region) = graphics.take_damage() {
+            window.present(&graphics.pixels, region);
+        }
+        let activity = stream
+            .wait_for_activity(Some(window.fd()))
+            .map_err(|error| format!("waiting for desktop events: {}", error))?;
+        if activity.queue && !window.process_events(&graphics.pixels) {
+            break;
+        }
+        if activity.socket {
+            stream.set_deadline(Deadline::after(setup.timing.response));
+            let result = match joined.receive_data(&mut stream) {
+                Ok(mcs::Incoming::Channel(channel, packet)) if channel == joined.global_channel => {
+                    active::update_desktop(&packet, share_id, &mut graphics)
+                }
+                Ok(mcs::Incoming::Channel(_, _)) => {
+                    Err(invalid("unexpected MCS channel in desktop session"))
+                }
+                Ok(mcs::Incoming::FastPath(packet)) => graphics.fast_path(&packet),
+                Err(error) => Err(error),
+            };
+            result.map_err(|error| format!("native desktop session ended: {}", error))?;
+        }
+    }
+    stream.set_deadline(Deadline::after(Duration::from_secs(1)));
+    let _ = mcs::disconnect(&mut stream);
+    Ok(0)
+}
+
+fn connect(
+    endpoint: &Endpoint,
+    mode: Mode,
+    setup: &Setup<'_>,
+    keepalive: Option<Keepalive>,
+    login: Option<(&Account, Password)>,
+) -> Result<Established, String> {
+    let address = endpoint.address();
+    let timing = setup.timing;
+    let mut attempt = 0;
+    loop {
+        match establish(
+            endpoint,
+            mode,
+            setup,
+            keepalive,
+            Deadline::after(timing.connect),
+            login
+                .as_ref()
+                .map(|(account, password)| (*account, password)),
+        ) {
+            Ok(connection) => return Ok(connection),
+            Err(error) if transient(&error) && attempt < timing.retries => {
+                let delay = Duration::from_millis((250 << attempt).min(2000));
+                attempt += 1;
+                eprintln!(
+                    "{}: {}. Retry {}/{} in {} ms.",
+                    address,
+                    error,
+                    attempt,
+                    timing.retries,
+                    delay.as_millis()
+                );
+                thread::sleep(delay);
+            }
+            Err(error) => {
+                return Err(format!(
+                    "{}: {} ({} attempt(s))",
+                    address,
+                    error,
+                    attempt + 1
+                ))
+            }
+        }
     }
 }
 
 fn establish(
     endpoint: &Endpoint,
-    depth: ProbeDepth,
+    mode: Mode,
     setup: &Setup<'_>,
-    remote_app: bool,
     keepalive: Option<Keepalive>,
     deadline: Deadline,
     login: Option<(&Account, &Password)>,
 ) -> io::Result<Established> {
+    let depth = match mode {
+        Mode::Probe(depth) => depth,
+        Mode::RemoteApp | Mode::Desktop => ProbeDepth::Active,
+    };
     let address = endpoint.address();
     let host = endpoint.host();
     let mut stream =
@@ -235,8 +338,13 @@ fn establish(
             context(phase, err)
         }
     };
-    let joined = mcs::connect(&mut stream, selected, remote_app, setup.client)
-        .map_err(|err| setup_error("MCS", err))?;
+    let joined = mcs::connect(
+        &mut stream,
+        selected,
+        matches!(mode, Mode::RemoteApp),
+        setup.client,
+    )
+    .map_err(|err| setup_error("MCS", err))?;
     let result = format!(
         "{} TLS verified. MCS joined user channel {} and global channel {}.",
         result, joined.user_id, joined.global_channel,
@@ -245,13 +353,28 @@ fn establish(
         return Ok(Established::Report(result));
     }
     let mut rail = rail::Client::default();
-    let display = active::activate(&mut stream, &joined, local_ip, &mut rail, setup.client)
-        .map_err(|err| setup_error("RDP activation", err))?;
+    let (display, graphics) = active::activate(
+        &mut stream,
+        &joined,
+        local_ip,
+        &mut rail,
+        setup.client,
+        matches!(mode, Mode::Desktop),
+    )
+    .map_err(|err| setup_error("RDP activation", err))?;
     let report = format!(
         "{} RDP share {:#x} activated. Server display {}x{}, {} bpp.",
         result, display.share_id, display.width, display.height, display.bpp
     );
-    if let Some(channel) = joined.rail_channel {
+    if let Some(graphics) = graphics {
+        Ok(Established::Desktop {
+            report,
+            stream,
+            joined,
+            share_id: display.share_id,
+            graphics: Box::new(graphics),
+        })
+    } else if let Some(channel) = joined.rail_channel {
         rail.handshake(
             &mut stream,
             &joined,
