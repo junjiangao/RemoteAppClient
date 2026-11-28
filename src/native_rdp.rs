@@ -4,6 +4,7 @@ mod rail;
 mod tls;
 
 use crate::session::{Application, Endpoint};
+use crate::shared::Owner;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
@@ -30,6 +31,7 @@ pub fn probe(
     depth: ProbeDepth,
     ca_file: Option<&Path>,
     launches: &[Application],
+    owner: Option<&mut Owner>,
 ) -> Result<(String, i32), String> {
     let address = endpoint.address();
     let mut stream = connect_socket(&address)?;
@@ -80,18 +82,63 @@ pub fn probe(
     let mut code = 0;
     if let Some(channel) = joined.rail_channel {
         rail.handshake(&mut stream, &joined, channel)?;
+        if let Some(owner) = owner {
+            println!("{}", report);
+            owner.started();
+            send_launches(&mut stream, &mut rail, &joined, channel, launches)?;
+            return hold_rail(&mut stream, &mut rail, &joined, channel, owner);
+        }
         for app in launches {
             let (result, raw) = rail.execute(&mut stream, &joined, channel, app)?;
-            report.push_str(&format!(
-                "\nRAIL {} result={:#x} raw={:#x}",
-                app.program, result, raw
-            ));
+            report.push('\n');
+            report.push_str(&launch_result(app, result, raw));
             if result != 0 {
                 code = 1;
             }
         }
     }
     Ok((report, code))
+}
+
+fn hold_rail(
+    stream: &mut tls::Stream,
+    rail: &mut rail::Client,
+    joined: &mcs::Joined,
+    channel: u16,
+    owner: &Owner,
+) -> Result<(String, i32), String> {
+    let mut batch = 0;
+    loop {
+        if let Some(apps) = owner.read_batch(batch)? {
+            send_launches(stream, rail, joined, channel, &apps)?;
+            batch = batch
+                .checked_add(1)
+                .ok_or("RemoteApp launch batch number overflow")?;
+        } else if stream
+            .wait_for_input(100)
+            .map_err(|err| format!("wait for RDP traffic: {}", err))?
+        {
+            rail.idle(stream, joined, channel)?;
+        }
+    }
+}
+
+fn send_launches(
+    stream: &mut tls::Stream,
+    rail: &mut rail::Client,
+    joined: &mcs::Joined,
+    channel: u16,
+    apps: &[Application],
+) -> Result<(), String> {
+    for app in apps {
+        let (result, raw) = rail.execute(stream, joined, channel, app)?;
+        println!("{}", launch_result(app, result, raw));
+    }
+    Ok(())
+}
+
+fn launch_result(app: &Application, result: u16, raw: u32) -> String {
+    format!("RAIL {} result={:#x} raw={:#x}", app.program, result, raw)
 }
 
 fn connect_socket(address: &str) -> Result<TcpStream, String> {

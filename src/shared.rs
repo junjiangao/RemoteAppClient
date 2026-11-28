@@ -1,6 +1,6 @@
 use crate::{
     backend::RunOptions,
-    session::{Application, Session},
+    session::{Application, Endpoint, Session},
 };
 use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -56,6 +56,31 @@ impl Owner {
         self.gate.take();
     }
 
+    pub fn read_batch(&self, number: u64) -> Result<Option<Vec<Application>>, String> {
+        let path = self.slot.join("queue").join(number.to_string());
+        let data = match fs::read_to_string(&path) {
+            Ok(data) => data,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(local_error(err)),
+        };
+        let data = data
+            .strip_suffix('\n')
+            .ok_or("incomplete RemoteApp launch batch")?;
+        let mut apps = Vec::new();
+        let mut lines = data.split('\n');
+        while let Some(program) = lines.next() {
+            let arguments = lines.next().ok_or("incomplete RemoteApp launch request")?;
+            let app = Application {
+                program: program.to_owned(),
+                arguments: Some(arguments.to_owned()).filter(|value| !value.is_empty()),
+                name: None,
+            };
+            validate(&app)?;
+            apps.push(app);
+        }
+        Ok(Some(apps))
+    }
+
     pub fn finished(mut self) {
         let gate = self.gate.take().or_else(|| take_gate(&self.slot).ok());
         if gate.is_some() {
@@ -86,10 +111,39 @@ pub fn open(
     extra: &[Application],
 ) -> Result<SessionAccess, String> {
     let first = session.app.as_ref().ok_or("missing RemoteApp program")?;
+    open_requests(
+        session.sharing_identity(),
+        options.certificate_policy(),
+        options.certificate.is_some(),
+        first,
+        extra,
+    )
+}
+
+pub fn open_native(
+    endpoint: &Endpoint,
+    ca_file: Option<&Path>,
+    launches: &[Application],
+) -> Result<SessionAccess, String> {
+    let (first, extra) = launches.split_first().ok_or("missing RemoteApp program")?;
+    let trust_path = ca_file
+        .map(fs::canonicalize)
+        .transpose()
+        .map_err(local_error)?;
+    let identity = format!("native-rdp-tls\n{}\n{:?}", endpoint.address(), trust_path).into_bytes();
+    open_requests(identity, "strict", true, first, extra)
+}
+
+fn open_requests(
+    identity: Vec<u8>,
+    certificate_policy: &str,
+    match_policy: bool,
+    first: &Application,
+    extra: &[Application],
+) -> Result<SessionAccess, String> {
     for app in std::iter::once(first).chain(extra) {
         validate(app)?;
     }
-    let identity = session.sharing_identity();
     let slot = runtime_slot(&identity).map_err(local_error)?;
     let gate = take_gate(&slot).map_err(local_error)?;
 
@@ -99,7 +153,7 @@ pub fn open(
         remove_stale_queue(&queue).map_err(local_error)?;
         private_directory(&queue).map_err(local_error)?;
         fs::write(slot.join("identity"), &identity).map_err(local_error)?;
-        fs::write(slot.join("certificate"), options.certificate_policy()).map_err(local_error)?;
+        fs::write(slot.join("certificate"), certificate_policy).map_err(local_error)?;
         if !extra.is_empty() {
             enqueue(&queue, extra.iter()).map_err(local_error)?;
         }
@@ -112,9 +166,9 @@ pub fn open(
         if fs::read(slot.join("identity")).map_err(local_error)? != identity {
             return Err("the session key is already used by a different connection".to_owned());
         }
-        if options.certificate.is_some()
+        if match_policy
             && fs::read(slot.join("certificate")).map_err(local_error)?
-                != options.certificate_policy().as_bytes()
+                != certificate_policy.as_bytes()
         {
             return Err("the active session uses a different certificate policy".to_owned());
         }

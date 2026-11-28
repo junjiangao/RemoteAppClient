@@ -19,7 +19,7 @@ Usage:
   remoteapp-client app --profile FILE.rdp APP [APP ...] [OPTIONS]
   remoteapp-client open FILE.rdp [FILE.rdp ...] [OPTIONS]
   remoteapp-client probe HOST[:PORT] [--tls | --mcs | --active] [--ca-file FILE]
-  remoteapp-client probe HOST[:PORT] --active --launch APP [--args ARGS] ...
+  remoteapp-client probe HOST[:PORT] --active --launch APP [--args ARGS] ... [--keep-alive]
   remoteapp-client doctor
 
 Options:
@@ -110,6 +110,7 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
     let mut depth = ProbeDepth::Negotiation;
     let mut ca_file = None;
     let mut launches = Vec::<Application>::new();
+    let mut keep_alive = false;
     while let Some(option) = args.next() {
         match option.to_str() {
             Some("--tls" | "--mcs" | "--active") if depth != ProbeDepth::Negotiation => {
@@ -118,6 +119,7 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             Some("--tls") => depth = ProbeDepth::Tls,
             Some("--mcs") => depth = ProbeDepth::Mcs,
             Some("--active") => depth = ProbeDepth::Active,
+            Some("--keep-alive") => keep_alive = true,
             Some("--ca-file") if ca_file.is_none() => {
                 ca_file = Some(args.next().ok_or("--ca-file requires a PEM file")?);
             }
@@ -155,8 +157,27 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
     if !launches.is_empty() && depth != ProbeDepth::Active {
         return Err("--launch requires --active".to_owned());
     }
-    let (report, code) =
-        native_rdp::probe(&endpoint, depth, ca_file.as_ref().map(Path::new), &launches)?;
+    if keep_alive && launches.is_empty() {
+        return Err("--keep-alive requires at least one --launch".to_owned());
+    }
+    let ca_file = ca_file.as_ref().map(Path::new);
+    let (report, code) = if keep_alive {
+        let mut owner = match shared::open_native(&endpoint, ca_file, &launches)? {
+            shared::SessionAccess::Submitted => {
+                println!(
+                    "Submitted {} launch request(s) to the native session.",
+                    launches.len()
+                );
+                return Ok(0);
+            }
+            shared::SessionAccess::Leader(owner) => owner,
+        };
+        let result = native_rdp::probe(&endpoint, depth, ca_file, &launches[..1], Some(&mut owner));
+        owner.finished();
+        result?
+    } else {
+        native_rdp::probe(&endpoint, depth, ca_file, &launches, None)?
+    };
     println!("{}", report);
     Ok(code)
 }

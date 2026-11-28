@@ -1,7 +1,7 @@
 use std::ffi::{CStr, CString};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpStream};
-use std::os::raw::{c_char, c_int, c_long, c_ulong, c_void};
+use std::os::raw::{c_char, c_int, c_long, c_short, c_ulong, c_void};
 use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
 use std::path::Path;
 use std::ptr::{self, NonNull};
@@ -14,6 +14,7 @@ const SSL_ERROR_ZERO_RETURN: c_int = 6;
 const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55;
 const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
 const TLS1_2_VERSION: c_long = 0x0303;
+const POLLIN: c_short = 1;
 
 // This subset of the OpenSSL ABI is shared by 1.1.1 and 3.x.
 #[repr(C)]
@@ -62,6 +63,7 @@ extern "C" {
     fn SSL_read(ssl: *mut Ssl, buffer: *mut c_void, size: c_int) -> c_int;
     fn SSL_write(ssl: *mut Ssl, buffer: *const c_void, size: c_int) -> c_int;
     fn SSL_get_error(ssl: *const Ssl, result: c_int) -> c_int;
+    fn SSL_pending(ssl: *const Ssl) -> c_int;
 }
 
 #[link(name = "crypto")]
@@ -70,6 +72,17 @@ extern "C" {
     fn ERR_clear_error();
     fn ERR_get_error() -> c_ulong;
     fn ERR_error_string_n(error: c_ulong, buffer: *mut c_char, length: usize);
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: c_short,
+    revents: c_short,
+}
+
+extern "C" {
+    fn poll(fds: *mut PollFd, count: c_ulong, timeout_ms: c_int) -> c_int;
 }
 
 struct Context(NonNull<SslContext>);
@@ -121,10 +134,29 @@ impl Drop for Context {
 pub struct Stream {
     ssl: NonNull<Ssl>,
     // SSL_set_fd borrows this descriptor. SSL_free must precede its closure.
-    _socket: TcpStream,
+    socket: TcpStream,
 }
 
 impl Stream {
+    pub fn wait_for_input(&self, timeout_ms: c_int) -> io::Result<bool> {
+        if unsafe { SSL_pending(self.ssl.as_ptr()) } > 0 {
+            return Ok(true);
+        }
+        let mut descriptor = PollFd {
+            fd: self.socket.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { poll(&mut descriptor, 1, timeout_ms) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        Ok(ready > 0)
+    }
+
     pub fn connect(socket: TcpStream, host: &str, ca_file: Option<&Path>) -> io::Result<Self> {
         let is_ip = host.parse::<IpAddr>().is_ok();
         let host =
@@ -136,10 +168,10 @@ impl Stream {
             let stream = Self {
                 ssl: NonNull::new(SSL_new(context.0.as_ptr()))
                     .ok_or_else(|| ssl_error("create TLS session"))?,
-                _socket: socket,
+                socket,
             };
             let ssl = stream.ssl.as_ptr();
-            if SSL_set_fd(ssl, stream._socket.as_raw_fd()) != 1 {
+            if SSL_set_fd(ssl, stream.socket.as_raw_fd()) != 1 {
                 return Err(ssl_error("attach TCP socket to TLS session"));
             }
             if is_ip {

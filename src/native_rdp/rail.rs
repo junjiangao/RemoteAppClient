@@ -141,14 +141,37 @@ impl Client {
             if let Some(order) = self.messages.pop_front() {
                 return Ok(order);
             }
-            let (received_channel, data) = joined.receive_data(stream)?;
-            if received_channel == channel {
-                self.push_chunk(&data)?;
-            } else if received_channel != joined.global_channel {
-                return Err(format!("unexpected MCS channel {}", received_channel));
-            }
+            self.receive(stream, joined, channel)?;
         }
         Err("timed out waiting for a RAIL response".to_owned())
+    }
+
+    pub fn idle(
+        &mut self,
+        stream: &mut impl Read,
+        joined: &Joined,
+        channel: u16,
+    ) -> Result<(), String> {
+        self.receive(stream, joined, channel)?;
+        if !self.messages.is_empty() {
+            return Err("unexpected RAIL handshake or result during an idle session".to_owned());
+        }
+        Ok(())
+    }
+
+    fn receive(
+        &mut self,
+        stream: &mut impl Read,
+        joined: &Joined,
+        channel: u16,
+    ) -> Result<(), String> {
+        let (received_channel, data) = joined.receive_data(stream)?;
+        if received_channel == channel {
+            self.push_chunk(&data)?;
+        } else if received_channel != joined.global_channel {
+            return Err(format!("unexpected MCS channel {}", received_channel));
+        }
+        Ok(())
     }
 }
 
