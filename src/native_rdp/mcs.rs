@@ -1,5 +1,4 @@
-use super::{context, invalid};
-use super::{DESKTOP_HEIGHT, DESKTOP_WIDTH};
+use super::{context, invalid, ClientSettings};
 use std::io::{self, Read, Write};
 
 const BASE_CHANNEL: u16 = 1001;
@@ -20,8 +19,9 @@ pub fn connect(
     stream: &mut (impl Read + Write),
     security_protocol: u32,
     rail: bool,
+    settings: &ClientSettings,
 ) -> io::Result<Joined> {
-    send(stream, &connect_initial(security_protocol, rail))?;
+    send(stream, &connect_initial(security_protocol, rail, settings))?;
     let (global_channel, rail_channel) = read_connect_response(&receive(stream)?, rail)?;
 
     // Erect Domain Request with zero subHeight and subInterval, then Attach User Request.
@@ -56,28 +56,44 @@ pub fn connect(
     })
 }
 
-fn connect_initial(security_protocol: u32, rail: bool) -> Vec<u8> {
+fn connect_initial(security_protocol: u32, rail: bool, settings: &ClientSettings) -> Vec<u8> {
     // [MS-RDPBCGR] 2.2.1.3.2: client core data through serverSelectedProtocol.
     let mut core = Vec::new();
     core.extend_from_slice(&0x0008_0004u32.to_le_bytes()); // RDP 5.0 through 8.1
-    for value in [DESKTOP_WIDTH, DESKTOP_HEIGHT, 0xca01, 0xaa03] {
+    for value in [settings.width, settings.height, 0xca01, 0xaa03] {
         core.extend_from_slice(&value.to_le_bytes());
     }
-    core.extend_from_slice(&0x0000_0409u32.to_le_bytes()); // US keyboard layout
+    core.extend_from_slice(&settings.keyboard_layout.to_le_bytes());
     core.extend_from_slice(&0u32.to_le_bytes()); // client build
-    for unit in "RemoteAppClient".encode_utf16().chain([0]) {
+    let name_offset = core.len();
+    for unit in settings.hostname.encode_utf16() {
         core.extend_from_slice(&unit.to_le_bytes());
     }
+    core.resize(name_offset + 32, 0); // NUL-terminated fixed-width UTF-16 client name
     for value in [4u32, 0, 12] {
         core.extend_from_slice(&value.to_le_bytes());
     }
     core.extend_from_slice(&[0; 64]); // IME file name
     core.extend_from_slice(&[0x01, 0xca, 1, 0, 0, 0, 0, 0]); // legacy color depth, product ID, serial
-    for value in [16u16, 0x0002, 0x0001] {
+    let (depth, supported) = match settings.bpp {
+        15 => (15u16, 0x0004),
+        16 => (16, 0x0002),
+        24 => (24, 0x0001),
+        32 => (24, 0x0009),
+        _ => (8, 0),
+    };
+    let flags = 0x0001
+        | if settings.bpp == 32 { 0x0002 } else { 0 }
+        | if settings.connection_type != 0 {
+            0x0020
+        } else {
+            0
+        };
+    for value in [depth, supported, flags] {
         core.extend_from_slice(&value.to_le_bytes());
     }
     core.extend_from_slice(&[0; 64]); // client digital product ID
-    core.extend_from_slice(&[0, 0]); // connection type, pad
+    core.extend_from_slice(&[settings.connection_type, 0]); // connection type, pad
     core.extend_from_slice(&security_protocol.to_le_bytes());
 
     let mut client_data = gcc_block(0xc001, &core);
@@ -389,5 +405,42 @@ impl Joined {
             u16::from_be_bytes([header[3], header[4]]),
             remaining.to_vec(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sends_native_options_in_client_core_data() {
+        let mut settings = ClientSettings::default();
+        settings.set_size("1280x800").unwrap();
+        settings.set_bpp("32").unwrap();
+        settings.set_keyboard("de").unwrap();
+        settings.set_network("wan").unwrap();
+        settings.set_hostname("工作站".to_owned()).unwrap();
+
+        let request = connect_initial(2, true, &settings);
+        let key = request
+            .windows(4)
+            .position(|bytes| bytes == b"Duca")
+            .unwrap();
+        let mut blocks = &request[key + 4..];
+        let data_size = per_length(&mut blocks).unwrap();
+        assert_eq!(data_size, blocks.len());
+        assert_eq!(blocks[..4], [0x01, 0xc0, 0xd8, 0x00]);
+        let core = &blocks[4..216];
+        assert_eq!(core[4..8], [0x00, 0x05, 0x20, 0x03]); // 1280x800
+        assert_eq!(core[12..16], 0x0407u32.to_le_bytes());
+        let name: Vec<u16> = core[20..52]
+            .chunks_exact(2)
+            .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+            .take_while(|unit| *unit != 0)
+            .collect();
+        assert_eq!(String::from_utf16(&name).unwrap(), "工作站");
+        assert_eq!(core[26..52], [0; 26]);
+        assert_eq!(core[136..142], [24, 0, 9, 0, 0x23, 0]); // 32 bpp and connection type flags
+        assert_eq!(core[206..212], [5, 0, 2, 0, 0, 0]); // WAN and HYBRID security
     }
 }

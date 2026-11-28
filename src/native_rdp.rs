@@ -2,6 +2,7 @@ mod active;
 mod auth;
 mod mcs;
 mod rail;
+mod settings;
 mod tls;
 mod transport;
 mod windows;
@@ -9,6 +10,7 @@ mod windows;
 use crate::session::{Application, Endpoint};
 use crate::shared::{self, NativeRequest, Owner};
 pub use auth::{Account, Password};
+pub use settings::ClientSettings;
 use std::io::{self, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
@@ -20,8 +22,6 @@ const PROTOCOL_RDP: u32 = 0;
 const PROTOCOL_SSL: u32 = 1;
 const PROTOCOL_HYBRID: u32 = 2;
 const PROTOCOL_HYBRID_EX: u32 = 8;
-const DESKTOP_WIDTH: u16 = 1024;
-const DESKTOP_HEIGHT: u16 = 768;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum ProbeDepth {
@@ -49,6 +49,12 @@ impl Default for Timing {
     }
 }
 
+pub struct Setup<'a> {
+    pub ca_file: Option<&'a Path>,
+    pub timing: &'a Timing,
+    pub client: &'a ClientSettings,
+}
+
 enum Established {
     Report(String),
     Rail {
@@ -63,23 +69,23 @@ enum Established {
 pub fn probe(
     endpoint: &Endpoint,
     depth: ProbeDepth,
-    ca_file: Option<&Path>,
+    setup: &Setup<'_>,
     launches: &[Application],
     owner: Option<&mut Owner>,
-    timing: &Timing,
     login: Option<(&Account, Password)>,
 ) -> Result<i32, String> {
     for app in launches {
         shared::validate(app)?;
     }
     let address = endpoint.address();
+    let timing = setup.timing;
     // Retry only while a new session has no Execute requests on the wire.
     let mut attempt = 0;
     let connection = loop {
         match establish(
             endpoint,
             depth,
-            ca_file,
+            setup,
             !launches.is_empty() || owner.is_some(),
             owner.as_ref().map(|_| timing.keepalive),
             Deadline::after(timing.connect),
@@ -167,7 +173,7 @@ pub fn probe(
 fn establish(
     endpoint: &Endpoint,
     depth: ProbeDepth,
-    ca_file: Option<&Path>,
+    setup: &Setup<'_>,
     remote_app: bool,
     keepalive: Option<Keepalive>,
     deadline: Deadline,
@@ -203,7 +209,7 @@ fn establish(
     }
     let local_ip = stream.local_addr()?.ip();
     let mut stream =
-        tls::Stream::connect(stream, host, ca_file).map_err(|err| context("TLS", err))?;
+        tls::Stream::connect(stream, host, setup.ca_file).map_err(|err| context("TLS", err))?;
     if depth == ProbeDepth::Tls {
         return Ok(Established::Report(format!(
             "{} TLS established and server identity verified.",
@@ -229,8 +235,8 @@ fn establish(
             context(phase, err)
         }
     };
-    let joined =
-        mcs::connect(&mut stream, selected, remote_app).map_err(|err| setup_error("MCS", err))?;
+    let joined = mcs::connect(&mut stream, selected, remote_app, setup.client)
+        .map_err(|err| setup_error("MCS", err))?;
     let result = format!(
         "{} TLS verified. MCS joined user channel {} and global channel {}.",
         result, joined.user_id, joined.global_channel,
@@ -239,12 +245,20 @@ fn establish(
         return Ok(Established::Report(result));
     }
     let mut rail = rail::Client::default();
-    let share_id = active::activate(&mut stream, &joined, local_ip, &mut rail)
+    let display = active::activate(&mut stream, &joined, local_ip, &mut rail, setup.client)
         .map_err(|err| setup_error("RDP activation", err))?;
-    let report = format!("{} RDP share {:#x} activated.", result, share_id);
+    let report = format!(
+        "{} RDP share {:#x} activated. Server display {}x{}, {} bpp.",
+        result, display.share_id, display.width, display.height, display.bpp
+    );
     if let Some(channel) = joined.rail_channel {
-        rail.handshake(&mut stream, &joined, channel)
-            .map_err(|err| setup_error("RAIL handshake", err))?;
+        rail.handshake(
+            &mut stream,
+            &joined,
+            channel,
+            (display.width, display.height),
+        )
+        .map_err(|err| setup_error("RAIL handshake", err))?;
         Ok(Established::Rail {
             report,
             stream,

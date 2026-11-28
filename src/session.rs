@@ -126,6 +126,7 @@ pub struct Application {
     pub program: String,
     pub arguments: Option<String>,
     pub name: Option<String>,
+    pub workdir: Option<String>,
 }
 
 #[derive(Debug)]

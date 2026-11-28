@@ -23,9 +23,9 @@ Usage:
   remoteapp-client app HOST[:PORT] APP [APP ...] [OPTIONS]
   remoteapp-client app --profile FILE.rdp APP [APP ...] [OPTIONS]
   remoteapp-client open FILE.rdp [FILE.rdp ...] [OPTIONS]
-  remoteapp-client open FILE.rdp [FILE.rdp ...] --native [--keep-alive] [--ca-file FILE]
-  remoteapp-client probe HOST[:PORT] [--tls | --mcs | --active] [--ca-file FILE]
-  remoteapp-client probe HOST[:PORT] --active [--launch APP | --path EXE] [--args ARGS] ... [--keep-alive]
+  remoteapp-client open FILE.rdp [FILE.rdp ...] --native [NATIVE OPTIONS]
+  remoteapp-client probe HOST[:PORT] [--tls | --mcs | --active] [NATIVE OPTIONS]
+  remoteapp-client probe HOST[:PORT] --active [--launch APP | --path EXE] [--args ARGS] [--workdir DIR] ...
   remoteapp-client probe HOST[:PORT] --close-window ID [--ca-file FILE]
   remoteapp-client doctor
 
@@ -50,7 +50,23 @@ Options:
   --version          Show version
 
 Native options:
+  --ca-file FILE              Trust a PEM CA file for the server connection
   --password-stdin            Read one password line for a new CredSSP session
+  --size WIDTHxHEIGHT         Requested desktop size (default 1024x768)
+  --bpp DEPTH                 Requested color depth: 8, 15, 16 (default), 24, 32
+  --kbd LAYOUT                us (default), uk, de, fr, ja, zh-cn, ru, or Windows layout ID
+  --network TYPE              modem, broadband-low, satellite, broadband-high, wan, or lan
+  --client-hostname NAME      RDP client name (default RemoteAppClient, up to 15 UTF-16 units)
+  --performance MODE          balanced, low-bandwidth, or compatibility
+  --wallpaper on|off          Toggle desktop wallpaper
+  --full-window-drag on|off   Toggle showing window content while dragging
+  --menu-animation on|off     Toggle menu animations
+  --themes on|off             Toggle visual themes
+  --font-smoothing on|off     Toggle font smoothing
+  --launch APP, --app APP     Launch a published app or a Windows program
+  --args ARGS, --app-args ARGS  Windows command line for the preceding app
+  --workdir DIR, --app-workdir DIR  Windows working directory for the preceding app
+  --keep-alive                Hold the native session for later launches
   --connect-timeout SECONDS   Deadline for each setup attempt (default 10)
   --response-timeout SECONDS  Deadline for each RAIL launch result (default 10)
   --retries COUNT             Additional transient setup retries (default 2)
@@ -151,11 +167,8 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
                     .ok_or("--close-window expects a nonzero decimal or hex window ID")?,
                 );
             }
-            Some(option @ ("--launch" | "--path")) => {
-                let program = args
-                    .next()
-                    .and_then(|value| value.into_string().ok())
-                    .ok_or_else(|| format!("{} requires a UTF-8 program value", option))?;
+            Some(option @ ("--launch" | "--app" | "--path")) => {
+                let program = native_value(&mut args, option)?;
                 launches.push(Application {
                     program: if option == "--path" {
                         windows_program_path(&program)?
@@ -164,21 +177,24 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
                     },
                     arguments: None,
                     name: None,
+                    workdir: None,
                 });
             }
-            Some("--args") => {
-                let app = launches
-                    .last_mut()
-                    .ok_or("--args requires a preceding --launch or --path")?;
-                if app.arguments.is_some() {
-                    return Err("a launch may have only one --args value".to_owned());
+            Some(option @ ("--args" | "--app-args" | "--workdir" | "--app-workdir")) => {
+                let app = launches.last_mut().ok_or_else(|| {
+                    format!("{} requires a preceding --launch, --app, or --path", option)
+                })?;
+                let target = if matches!(option, "--args" | "--app-args") {
+                    &mut app.arguments
+                } else {
+                    &mut app.workdir
+                };
+                if target.is_some() {
+                    return Err(format!("a launch may have only one {} value", option));
                 }
-                let value = args
-                    .next()
-                    .and_then(|value| value.into_string().ok())
-                    .ok_or("--args requires a UTF-8 value")?;
-                validate_value("--args", &value)?;
-                app.arguments = Some(value);
+                let value = native_value(&mut args, option)?;
+                validate_value(option, &value)?;
+                *target = Some(value);
             }
             _ => native.apply(&option, &mut args)?,
         }
@@ -190,6 +206,8 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             || !launches.is_empty()
             || native.keep_alive
             || native.password_stdin
+            || native.core_options
+            || native.performance_options
         {
             return Err(
                 "--close-window requires an existing native session and cannot start one"
@@ -209,6 +227,9 @@ struct NativeOptions {
     keep_alive: bool,
     configured_keepalive: bool,
     timing: native_rdp::Timing,
+    client: native_rdp::ClientSettings,
+    core_options: bool,
+    performance_options: bool,
     user: Option<String>,
     domain: Option<String>,
     password_stdin: bool,
@@ -237,6 +258,28 @@ impl NativeOptions {
             }
             Some("--ca-file") if self.ca_file.is_none() => {
                 self.ca_file = Some(args.next().ok_or("--ca-file requires a PEM file")?.into());
+            }
+            Some(option @ ("--size" | "--bpp" | "--kbd" | "--network" | "--client-hostname")) => {
+                let value = native_value(args, option)?;
+                match option {
+                    "--size" => self.client.set_size(&value)?,
+                    "--bpp" => self.client.set_bpp(&value)?,
+                    "--kbd" => self.client.set_keyboard(&value)?,
+                    "--network" => self.client.set_network(&value)?,
+                    _ => self.client.set_hostname(value)?,
+                }
+                self.core_options = true;
+            }
+            Some(option @ "--performance") => {
+                self.client.set_performance(&native_value(args, option)?)?;
+                self.performance_options = true;
+            }
+            Some(
+                option @ ("--wallpaper" | "--full-window-drag" | "--menu-animation" | "--themes"
+                | "--font-smoothing"),
+            ) => {
+                self.client.toggle(option, &native_value(args, option)?)?;
+                self.performance_options = true;
             }
             Some(option @ ("--keepalive-idle" | "--keepalive-interval" | "--keepalive-probes")) => {
                 self.configured_keepalive = true;
@@ -315,13 +358,34 @@ fn run_native(
         return Err("--ca-file requires --tls, --mcs, or --active".to_owned());
     }
     if !launches.is_empty() && depth != ProbeDepth::Active {
-        return Err("--launch and --path require --active".to_owned());
+        return Err("--launch, --app, and --path require --active".to_owned());
     }
     if options.keep_alive && depth != ProbeDepth::Active {
         return Err("--keep-alive requires --active".to_owned());
     }
+    if options.core_options && !matches!(depth, ProbeDepth::Mcs | ProbeDepth::Active) {
+        return Err(
+            "--size, --bpp, --kbd, --network, and --client-hostname require --mcs or --active"
+                .to_owned(),
+        );
+    }
+    if options.performance_options && depth != ProbeDepth::Active {
+        return Err("native performance options require --active".to_owned());
+    }
+    let setup = native_rdp::Setup {
+        ca_file,
+        timing: &options.timing,
+        client: &options.client,
+    };
     if options.keep_alive {
-        let mut owner = match shared::open_native(endpoint, ca_file, account, launches)? {
+        let mut owner = match shared::open_native(
+            endpoint,
+            ca_file,
+            account,
+            launches,
+            &options.client,
+            options.core_options || options.performance_options,
+        )? {
             shared::SessionAccess::Submitted => {
                 if launches.is_empty() {
                     println!("Native session already held for this endpoint.");
@@ -339,10 +403,9 @@ fn run_native(
             native_rdp::probe(
                 endpoint,
                 depth,
-                ca_file,
+                &setup,
                 &launches[..launches.len().min(1)],
                 Some(&mut owner),
-                &options.timing,
                 account.zip(password),
             )
         });
@@ -353,13 +416,18 @@ fn run_native(
         native_rdp::probe(
             endpoint,
             depth,
-            ca_file,
+            &setup,
             launches,
             None,
-            &options.timing,
             account.zip(password),
         )
     }
+}
+
+fn native_value(args: &mut impl Iterator<Item = OsString>, option: &str) -> Result<String, String> {
+    args.next()
+        .and_then(|value| value.into_string().ok())
+        .ok_or_else(|| format!("{} requires a UTF-8 value", option))
 }
 
 fn native_number(
@@ -423,12 +491,13 @@ fn open(destination: OsString, args: &[OsString]) -> Result<i32, String> {
         .unwrap_or(args.len());
     let (additional_paths, options) = args.split_at(first_option);
     let path = Path::new(&destination);
-    let mut session = rdp::read(path)?;
     if let Some((mode, native_options)) = options.split_first() {
         if mode == "--native" {
+            let session = rdp::read_native(path)?;
             return open_native_profiles(path, session, additional_paths, native_options);
         }
     }
+    let mut session = rdp::read(path)?;
     let mut run_options = apply_options(&mut session, Entry::Open, options)?;
     if !additional_paths.is_empty() && session.app.is_none() {
         return Err("opening multiple files requires RemoteApp profiles".to_owned());
@@ -467,7 +536,7 @@ fn open_native_profiles(
         .account(session.user.as_deref(), session.domain.as_deref())
         .map_err(|reason| format!("{}: {}", path.display(), reason))?;
     for path in additional.iter().map(Path::new) {
-        let mut next = rdp::read(path)?;
+        let mut next = rdp::read_native(path)?;
         let app = native_profile_app(path, &mut next)?;
         let next_account = options
             .account(next.user.as_deref(), next.domain.as_deref())
@@ -613,6 +682,7 @@ fn apply_options(
                     },
                     arguments: pending_app_args.take(),
                     name: None,
+                    workdir: None,
                 });
             }
             "--args" | "--app-args" if entry != Entry::Open => {
@@ -679,6 +749,7 @@ fn apply_options(
                     program: application_program(program)?,
                     arguments: pending_app_args.take(),
                     name: None,
+                    workdir: None,
                 });
             }
             _ => return Err(format!("unknown option {}. See --help.", option)),

@@ -3,7 +3,6 @@ use super::windows::Windows;
 use super::{
     active,
     mcs::{Incoming, Joined},
-    DESKTOP_HEIGHT, DESKTOP_WIDTH,
 };
 use crate::session::Application;
 use std::collections::VecDeque;
@@ -88,6 +87,7 @@ impl Client {
         stream: &mut (impl Read + Write),
         joined: &Joined,
         channel: u16,
+        (width, height): (u16, u16),
     ) -> io::Result<()> {
         let (kind, body) = self.next(stream, joined, channel)?;
         if !matches!((kind, body.len()), (HANDSHAKE, 4) | (HANDSHAKE_EX, 8)) {
@@ -97,7 +97,7 @@ impl Client {
         send(stream, joined, channel, HANDSHAKE, &4u32.to_le_bytes())?;
         send(stream, joined, channel, CLIENT_STATUS, &[0; 4])?;
         let mut work_area = 0x2fu32.to_le_bytes().to_vec(); // SPI_SET_WORK_AREA
-        for coord in [0, 0, DESKTOP_WIDTH, DESKTOP_HEIGHT] {
+        for coord in [0, 0, width, height] {
             work_area.extend_from_slice(&coord.to_le_bytes());
         }
         send(stream, joined, channel, SYSTEM_PARAMETERS, &work_area)
@@ -111,16 +111,27 @@ impl Client {
         app: &Application,
     ) -> io::Result<(u16, u32)> {
         let program = unicode(&app.program);
+        let workdir = unicode(app.workdir.as_deref().unwrap_or(""));
         let arguments = unicode(app.arguments.as_deref().unwrap_or(""));
-        if program.is_empty() || program.len() > 520 || arguments.len() > 16_000 {
+        if program.is_empty()
+            || program.len() > 520
+            || workdir.len() > 520
+            || arguments.len() > 16_000
+        {
             return Err(invalid("RAIL launch string exceeds the protocol limits"));
         }
         let mut request = Vec::new();
         // Flags zero selects executable launch for both published aliases and executable paths.
-        for value in [0, program.len() as u16, 0, arguments.len() as u16] {
+        for value in [
+            0,
+            program.len() as u16,
+            workdir.len() as u16,
+            arguments.len() as u16,
+        ] {
             request.extend_from_slice(&value.to_le_bytes());
         }
         request.extend(program);
+        request.extend(workdir);
         request.extend(arguments);
         send(stream, joined, channel, EXECUTE, &request)?;
 

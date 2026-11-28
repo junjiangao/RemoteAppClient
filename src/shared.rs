@@ -1,7 +1,7 @@
 use crate::{
     backend::RunOptions,
-    native_rdp::Account,
-    session::{Application, Endpoint, Session},
+    native_rdp::{Account, ClientSettings},
+    session::{validate_value, Application, Endpoint, Session},
 };
 use std::env;
 use std::ffi::CString;
@@ -32,6 +32,7 @@ extern "C" {
 
 pub const QUEUE_ENV: &str = "REMOTEAPP_LAUNCH_QUEUE";
 const CLOSE_WINDOW: &str = "\tclose-window";
+const LAUNCH_WITH_WORKDIR: &str = "\tlaunch-with-workdir";
 
 pub enum SessionAccess {
     Leader(Owner),
@@ -153,17 +154,36 @@ impl Owner {
             .ok_or("incomplete RemoteApp launch batch")?;
         let mut apps = Vec::new();
         let mut lines = data.split('\n');
-        while let Some(program) = lines.next() {
-            let arguments = lines.next().ok_or("incomplete RemoteApp launch request")?;
-            if program == CLOSE_WINDOW {
-                let id = arguments.parse().map_err(|_| "invalid queued window ID")?;
+        while let Some(entry) = lines.next() {
+            if entry == CLOSE_WINDOW {
+                let id = lines
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .ok_or("invalid queued window ID")?;
                 apps.push(NativeRequest::CloseWindow(id));
                 continue;
             }
+            let program = if entry == LAUNCH_WITH_WORKDIR {
+                lines.next().ok_or("missing queued RemoteApp program")?
+            } else {
+                entry
+            };
+            let arguments = lines.next().ok_or("incomplete RemoteApp launch request")?;
+            let workdir = if entry == LAUNCH_WITH_WORKDIR {
+                Some(
+                    lines
+                        .next()
+                        .ok_or("missing queued RemoteApp working directory")?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
             let app = Application {
                 program: program.to_owned(),
                 arguments: Some(arguments.to_owned()).filter(|value| !value.is_empty()),
                 name: None,
+                workdir,
             };
             validate(&app)?;
             apps.push(NativeRequest::Launch(app));
@@ -279,6 +299,7 @@ pub fn open(
         options.certificate.is_some(),
         Some(first),
         extra,
+        None,
     )
 }
 
@@ -287,11 +308,21 @@ pub fn open_native(
     ca_file: Option<&Path>,
     account: Option<&Account>,
     launches: &[Application],
+    settings: &ClientSettings,
+    explicit_settings: bool,
 ) -> Result<SessionAccess, String> {
     let first = launches.first();
     let extra = launches.get(1..).unwrap_or_default();
     let identity = native_identity(endpoint, ca_file, account)?;
-    let mut access = open_requests(identity, "strict", true, first, extra)?;
+    let record = settings.session_record();
+    let mut access = open_requests(
+        identity,
+        "strict",
+        true,
+        first,
+        extra,
+        Some((&record, explicit_settings)),
+    )?;
     if let SessionAccess::Leader(owner) = &mut access {
         owner.native_queue = Some(NativeQueue::default());
         // The queue can receive submissions while the session connects or retries.
@@ -351,6 +382,7 @@ fn open_requests(
     match_policy: bool,
     first: Option<&Application>,
     extra: &[Application],
+    native_settings: Option<(&str, bool)>,
 ) -> Result<SessionAccess, String> {
     for app in first.into_iter().chain(extra) {
         validate(app)?;
@@ -365,6 +397,9 @@ fn open_requests(
         private_directory(&queue).map_err(local_error)?;
         fs::write(slot.join("identity"), &identity).map_err(local_error)?;
         fs::write(slot.join("certificate"), certificate_policy).map_err(local_error)?;
+        if let Some((settings, _)) = native_settings {
+            fs::write(queue.join("native-settings"), settings).map_err(local_error)?;
+        }
         if !extra.is_empty() {
             enqueue(&queue, extra.iter()).map_err(local_error)?;
         }
@@ -384,6 +419,26 @@ fn open_requests(
         {
             return Err("the active session uses a different certificate policy".to_owned());
         }
+        if let Some((settings, explicit)) = native_settings {
+            let has_workdir = first
+                .into_iter()
+                .chain(extra)
+                .any(|app| app.workdir.is_some());
+            if explicit || has_workdir {
+                let active = fs::read_to_string(queue.join("native-settings")).map_err(|error| {
+                    if error.kind() == io::ErrorKind::NotFound {
+                        "the active native session predates client settings and working directory support".to_owned()
+                    } else {
+                        local_error(error)
+                    }
+                })?;
+                if explicit && active != settings {
+                    return Err(
+                        "the active native session uses different client settings".to_owned()
+                    );
+                }
+            }
+        }
         if let Some(first) = first {
             enqueue(&queue, std::iter::once(first).chain(extra)).map_err(local_error)?;
         }
@@ -402,6 +457,14 @@ pub fn validate(app: &Application) -> Result<(), String> {
     // MS-RDPERP 2.2.2.3.1 measures the limits in UTF-16 bytes.
     if app.program.encode_utf16().count() > 260 {
         return Err("RemoteApp program exceeds 260 UTF-16 code units".to_owned());
+    }
+    if let Some(workdir) = &app.workdir {
+        validate_value("RemoteApp working directory", workdir)?;
+        if workdir.trim().is_empty() || workdir.encode_utf16().count() > 260 {
+            return Err(
+                "RemoteApp working directory requires 1 to 260 UTF-16 code units".to_owned(),
+            );
+        }
     }
     if app
         .arguments
@@ -508,8 +571,14 @@ fn remove_stale_queue(queue: &Path) -> io::Result<()> {
 fn enqueue<'a>(queue: &Path, apps: impl Iterator<Item = &'a Application>) -> io::Result<()> {
     publish_batch(queue, |file| {
         for app in apps {
+            if app.workdir.is_some() {
+                writeln!(file, "{}", LAUNCH_WITH_WORKDIR)?;
+            }
             writeln!(file, "{}", app.program)?;
             writeln!(file, "{}", app.arguments.as_deref().unwrap_or(""))?;
+            if let Some(workdir) = &app.workdir {
+                writeln!(file, "{}", workdir)?;
+            }
         }
         Ok(())
     })

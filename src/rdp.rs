@@ -8,6 +8,14 @@ use std::path::Path;
 const MAX_FILE_SIZE: u64 = 1024 * 1024;
 
 pub fn read(path: &Path) -> Result<Session, String> {
+    read_profile(path, false)
+}
+
+pub fn read_native(path: &Path) -> Result<Session, String> {
+    read_profile(path, true)
+}
+
+fn read_profile(path: &Path, native: bool) -> Result<Session, String> {
     let mut bytes = Vec::new();
     let file = File::open(path).map_err(|err| format!("{}: {}", path.display(), err))?;
     if !file.metadata().map_err(|err| err.to_string())?.is_file() {
@@ -19,7 +27,7 @@ pub fn read(path: &Path) -> Result<Session, String> {
     if bytes.len() as u64 > MAX_FILE_SIZE {
         return Err(format!("{}: .rdp file exceeds 1 MiB", path.display()));
     }
-    parse(&bytes).map_err(|err| format!("{}: {}", path.display(), err))
+    parse(&bytes, native).map_err(|err| format!("{}: {}", path.display(), err))
 }
 
 fn decode(bytes: &[u8]) -> Result<String, String> {
@@ -46,7 +54,7 @@ fn decode(bytes: &[u8]) -> Result<String, String> {
     String::from_utf8(contents.to_vec()).map_err(|_| "invalid UTF-8 .rdp file".to_owned())
 }
 
-fn parse(bytes: &[u8]) -> Result<Session, String> {
+fn parse(bytes: &[u8], native: bool) -> Result<Session, String> {
     let text = decode(bytes)?;
     let mut fields = BTreeMap::new();
     for (index, line) in text.lines().enumerate() {
@@ -61,6 +69,7 @@ fn parse(bytes: &[u8]) -> Result<Session, String> {
             | "remoteapplicationname"
             | "gatewayhostname"
             | "loadbalanceinfo" => "s",
+            "shell working directory" if native => "s",
             "server port"
             | "remoteapplicationmode"
             | "gatewayusagemethod"
@@ -107,6 +116,7 @@ fn parse(bytes: &[u8]) -> Result<Session, String> {
                 .to_owned(),
             arguments: value("remoteapplicationcmdline").map(str::to_owned),
             name: value("remoteapplicationname").map(str::to_owned),
+            workdir: value("shell working directory").map(str::to_owned),
         });
     } else {
         session.size = match (value("desktopwidth"), value("desktopheight")) {

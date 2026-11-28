@@ -1,4 +1,4 @@
-use super::invalid;
+use super::{invalid, ClientSettings};
 use super::{
     mcs::{Incoming, Joined},
     rail,
@@ -11,14 +11,25 @@ const DEMAND_ACTIVE: u16 = 0x11;
 const CONFIRM_ACTIVE: u16 = 0x13;
 const DATA_PDU: u16 = 0x17;
 
+pub struct Display {
+    pub share_id: u32,
+    pub width: u16,
+    pub height: u16,
+    pub bpp: u16,
+}
+
 pub fn activate(
     stream: &mut (impl Read + Write),
     joined: &Joined,
     local_ip: IpAddr,
     rail: &mut rail::Client,
-) -> io::Result<u32> {
+    settings: &ClientSettings,
+) -> io::Result<Display> {
     let requires_rail = joined.rail_channel.is_some();
-    joined.send_global(stream, &client_info(local_ip, requires_rail))?;
+    joined.send_global(
+        stream,
+        &client_info(local_ip, requires_rail, settings.performance_flags),
+    )?;
     check_license(&joined.receive_global(stream)?)?;
     let demand = joined.receive_global(stream)?;
     let (kind, source, demand) = share_control(&demand)?;
@@ -33,7 +44,7 @@ pub fn activate(
     }
     let caps = &demand[8 + source_size..8 + source_size + set_size];
     let bitmap = bitmap_settings(caps, requires_rail)?;
-    let confirm = confirm_active(share_id, bitmap, requires_rail);
+    let confirm = confirm_active(share_id, bitmap, requires_rail, settings.keyboard_layout);
     joined.send_global(
         stream,
         &pack_share(CONFIRM_ACTIVE, joined.user_id, &confirm),
@@ -83,7 +94,15 @@ pub fn activate(
             31 if body.starts_with(&[1, 0]) && body.len() == 4 => synchronized = true,
             20 if body.starts_with(&[4, 0]) && body.len() == 8 => cooperated = true,
             20 if body.starts_with(&[2, 0]) && body.len() == 8 => granted = true,
-            40 if body.len() >= 8 && synchronized && cooperated && granted => return Ok(share_id),
+            40 if body.len() >= 8 && synchronized && cooperated && granted => {
+                let (bpp, width, height) = bitmap;
+                return Ok(Display {
+                    share_id,
+                    width,
+                    height,
+                    bpp,
+                });
+            }
             47 => server_error(body)?,
             20 | 31 | 40 => return Err(invalid("invalid RDP finalization sequence or PDU")),
             _ => {} // e.g. optional Set Keyboard Indicators
@@ -138,7 +157,7 @@ mod tests {
     }
 }
 
-fn client_info(local_ip: IpAddr, rail: bool) -> Vec<u8> {
+fn client_info(local_ip: IpAddr, rail: bool, performance_flags: u32) -> Vec<u8> {
     // SEC_INFO_PKT, CodePage, and INFO_MOUSE | INFO_DISABLECTRLALTDEL | INFO_UNICODE.
     let mut info = vec![0x40, 0, 0, 0, 0, 0, 0, 0, 0x13, 0, 0, 0];
     if rail {
@@ -159,7 +178,7 @@ fn client_info(local_ip: IpAddr, rail: bool) -> Vec<u8> {
     info.extend_from_slice(&[2, 0, 0, 0]); // empty client directory
     info.extend_from_slice(&[0; 172]); // UTC time zone
     info.extend_from_slice(&[0; 4]); // client session ID
-    info.extend_from_slice(&[0x07, 0, 0, 0]); // disable wallpaper, full drag and menu animation
+    info.extend_from_slice(&performance_flags.to_le_bytes());
     info.extend_from_slice(&[0; 6]); // no reconnect cookie or reserved data
     info
 }
@@ -266,7 +285,12 @@ fn send_data(
     joined.send_global(stream, &pack_share(DATA_PDU, joined.user_id, &data))
 }
 
-fn confirm_active(share: u32, (bpp, width, height): (u16, u16, u16), rail: bool) -> Vec<u8> {
+fn confirm_active(
+    share: u32,
+    (bpp, width, height): (u16, u16, u16),
+    rail: bool,
+    keyboard_layout: u32,
+) -> Vec<u8> {
     let mut caps = Vec::new();
     let mut add = |kind: u16, data: &[u8]| {
         caps.extend_from_slice(&kind.to_le_bytes());
@@ -299,7 +323,7 @@ fn confirm_active(share: u32, (bpp, width, height): (u16, u16, u16), rail: bool)
     add(8, &[0; 6]); // no color pointer cache
     let mut input = [0; 84];
     input[0] = 1; // INPUT_FLAG_SCANCODES
-    input[4..8].copy_from_slice(&0x0000_0409u32.to_le_bytes());
+    input[4..8].copy_from_slice(&keyboard_layout.to_le_bytes());
     input[8] = 4;
     input[16] = 12;
     add(13, &input);

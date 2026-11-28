@@ -4,7 +4,7 @@ RemoteAppClient 面向 Linux 上的 Windows 远程桌面和 RemoteApp。主分�
 
 ## 自研 RDP 连接测试
 
-开发分支的 `probe` 命令直接连到服务器，按微软 [MS-RDPBCGR](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/023f1e69-cfe8-4ee6-9ee0-7e759fb4e4ee) 规范执行连接测试。默认端口为 3389。此命令可在没有 FreeRDP 和图形环境的系统上运行。
+`probe` 命令直接连到服务器，按微软 [MS-RDPBCGR](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/023f1e69-cfe8-4ee6-9ee0-7e759fb4e4ee) 规范执行连接测试。默认端口为 3389。此命令可在没有 FreeRDP 和图形环境的系统上运行。
 
 ```sh
 remoteapp-client probe rds.example.net
@@ -24,8 +24,10 @@ remoteapp-client probe rds.example.net --active --path 'C:\Program Files\Tools\V
 | `--active` | 完成基础能力交换和会话激活。没有指定账号时使用 TLS 直连。指定账号时使用 CredSSP/NLA。服务器当前须直接返回 `STATUS_VALID_CLIENT`。 |
 | `--user USER` / `--domain DOMAIN` | 登录 Windows 账号。也可把账号写为 `DOMAIN\username`。首次连接在终端输入密码。 |
 | `--password-stdin` | 为首次连接从标准输入读取一行密码，适合由脚本或密码管理器通过管道传入。 |
-| `--launch APP` | 配合 `--active` 测试 RAIL 应用启动请求。可重复指定应用，`--args` 绑定前一个应用。输出每个请求的服务端返回码。 |
-| `--path EXE` | 直接指定 Windows 服务端的绝对程序路径，支持盘符路径和 UNC 路径。可与别名混用，`--args` 绑定前一个程序。 |
+| `--launch APP` / `--app APP` | 配合 `--active` 测试 RAIL 应用启动请求。可重复指定应用。输出每个请求的服务端返回码。 |
+| `--path EXE` | 指定 Windows 服务端的绝对程序路径，支持盘符路径和 UNC 路径，可与别名混用。 |
+| `--args ARGS` / `--app-args ARGS` | 为前一个应用指定 Windows 命令行。 |
+| `--workdir DIR` / `--app-workdir DIR` | 为前一个应用指定 Windows 工作目录，最多 260 个 UTF-16 代码单元。 |
 | `--keep-alive` | 保持测试连接和应用启动队列，可先建立空会话。后续命令可用相同地址和 CA 配置，向已有连接提交单个或多个应用。服务端返回码由持有连接的进程输出。 |
 | `--keepalive-idle SECONDS` | TCP 开始探测前的空闲时间，默认 30 秒。 |
 | `--keepalive-interval SECONDS` | 连续未收到回应时的 TCP 探测间隔，默认 10 秒。 |
@@ -36,13 +38,33 @@ remoteapp-client probe rds.example.net --active --path 'C:\Program Files\Tools\V
 | `--response-timeout SECONDS` | 每个 RAIL 启动请求从发送到收到回执的总时限，默认 10 秒。 |
 | `--retries COUNT` | 建立连接时遇到暂时性传输故障的额外重试次数，默认 2 次，可设为 0–5。退避从 250 毫秒起逐次翻倍，最多 2 秒。 |
 
+### 客户端协商参数
+
+| xfreerdp3 选项 | 自研客户端选项 | 用法 |
+| --- | --- | --- |
+| `/size:1280x800` | `--size 1280x800` | 请求远程桌面尺寸，默认 `1024x768`。 |
+| `/bpp:32` | `--bpp 32` | 请求色深，可选 `8`、`15`、`16`、`24`、`32`，默认 `16`。 |
+| `/kbd:layout:0x0407` | `--kbd de` | 声明 Windows 键盘布局，接受 `us`、`uk`、`de`、`fr`、`ja`、`zh-cn`、`ru`，也接受十进制或 `0x` 布局 ID。默认 `us`。 |
+| `/network:wan` | `--network wan` | 声明连接类型，支持 `modem`、`broadband-low`、`satellite`、`broadband-high`、`wan`、`lan`。 |
+| `/client-hostname:WorkLinux` | `--client-hostname WorkLinux` | 声明客户端名称，最长 15 个 UTF-16 代码单元。 |
+| `+wallpaper`、`+window-drag`、`+menu-anims`、`+themes`、`+fonts` | `--wallpaper`、`--full-window-drag`、`--menu-animation`、`--themes`、`--font-smoothing` | 每项接受 `on` 或 `off`，发送给服务端作为显示效果偏好。 |
+| `/app:program:...,cmd:...,workdir:...` | `--app PROGRAM --args ARGS --workdir DIR` | 将命令行和工作目录绑定到该应用。 |
+
+尺寸、色深、键盘布局、连接类型和客户端名称可用于 `probe --mcs`、`probe --active` 和 `open --native`。`--performance` 和各项显示效果开关可用于 `probe --active` 和 `open --native`。先选 `balanced`（默认，关闭壁纸、拖动时显示窗口内容和菜单动画）、`low-bandwidth`（额外关闭主题），或 `compatibility`（清除性能标志），再用 `on` 或 `off` 覆盖各项。激活日志显示服务端确认的尺寸和色深。
+
+参见 [xfreerdp3 手册](https://manpages.debian.org/testing/freerdp3-x11/xfreerdp3.1.en.html)。
+
 以下两个命令可在不同终端执行。第一个进程保持连接，第二个向同一会话提交请求。
 
 ```sh
-remoteapp-client probe rds.example.net --active --keep-alive --keepalive-idle 30
-remoteapp-client probe rds.example.net --active --keep-alive --path 'C:\Windows\System32\notepad.exe' --args 'C:\Notes.txt'
-remoteapp-client probe rds.example.net --close-window 0x32
+remoteapp-client probe rds.example.net --active --keep-alive --user 'CONTOSO\alice' \
+  --size 1600x900 --bpp 32 --kbd zh-cn --network wan --performance low-bandwidth
+remoteapp-client probe rds.example.net --active --keep-alive --user 'CONTOSO\alice' \
+  --path 'C:\Windows\System32\notepad.exe' --args 'C:\Notes.txt' --workdir 'C:\Windows'
+remoteapp-client probe rds.example.net --close-window 0x32 --user 'CONTOSO\alice'
 ```
+
+追加应用时可以省略协商参数，沿用现有会话的配置。如果显式指定任意协商或性能选项，整套配置必须与建立会话时相同。关闭窗口时也要使用建立会话时的账号和 CA 配置。
 
 安全协议拒绝、证书校验失败和无效报文会立即结束。RAIL 请求发出后发生连接故障或回执超时，日志标记该请求为 `outcome unknown`，未发送的队列请求为 `not sent`。这条连接随后结束，避免再次发送可能已经在服务端执行的启动请求。共享测试连接启用 TCP keepalive 来检测无响应的对端。
 
@@ -62,6 +84,7 @@ username:s:CONTOSO\alice
 remoteapplicationmode:i:1
 remoteapplicationprogram:s:C:\Program Files\Tools\Viewer.exe
 remoteapplicationcmdline:s:"D:\Docs\报告 1.pdf" --mode=preview
+shell working directory:s:D:\Docs
 ```
 
 ```sh
