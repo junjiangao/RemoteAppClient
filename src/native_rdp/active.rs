@@ -84,15 +84,58 @@ pub fn activate(
             20 if body.starts_with(&[4, 0]) && body.len() == 8 => cooperated = true,
             20 if body.starts_with(&[2, 0]) && body.len() == 8 => granted = true,
             40 if body.len() >= 8 && synchronized && cooperated && granted => return Ok(share_id),
-            47 if body.len() >= 4 => {
-                let code = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-                return Err(invalid(format!("server reported RDP error {:#x}", code)));
-            }
+            47 => server_error(body)?,
             20 | 31 | 40 => return Err(invalid("invalid RDP finalization sequence or PDU")),
             _ => {} // e.g. optional Set Keyboard Indicators
         }
     }
     Err(invalid("server did not finish RDP activation"))
+}
+
+pub fn check_server_error(packet: &[u8]) -> io::Result<()> {
+    if packet.get(2) != Some(&(DATA_PDU as u8)) || packet.get(14) != Some(&47) {
+        return Ok(());
+    }
+    let (_, _, data) = share_control(packet)?;
+    if data.len() != 16 || data[9] != 0 {
+        return Err(invalid("invalid RDP Set Error Info header"));
+    }
+    server_error(&data[12..])
+}
+
+fn server_error(data: &[u8]) -> io::Result<()> {
+    let bytes = <[u8; 4]>::try_from(data).map_err(|_| invalid("invalid RDP Set Error Info"))?;
+    let code = u32::from_le_bytes(bytes);
+    let reason = match code {
+        0 => return Ok(()),
+        1 | 0x0b => "server administrator disconnected the session",
+        2 => "server administrator logged off the session",
+        3 => "server idle session limit reached",
+        4 => "server active session limit reached",
+        5 => "server replaced the connection with another client",
+        7 => "server denied the connection",
+        9 => "server reported insufficient privileges",
+        _ => "server reported a session error",
+    };
+    Err(invalid(format!("{} (RDP error {:#x})", reason, code)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_server_error, pack_share, DATA_PDU};
+
+    #[test]
+    fn reports_server_session_limits() {
+        let mut data = [0; 16];
+        data[8] = 47;
+        for (code, message) in [(3, "idle session limit"), (4, "active session limit")] {
+            data[12] = code;
+            let packet = pack_share(DATA_PDU, 1002, &data);
+            let error = check_server_error(&packet).unwrap_err();
+            assert!(error.to_string().contains(message));
+        }
+        assert!(check_server_error(&pack_share(DATA_PDU, 1002, &data[..9])).is_err());
+    }
 }
 
 fn client_info(local_ip: IpAddr, rail: bool) -> Vec<u8> {

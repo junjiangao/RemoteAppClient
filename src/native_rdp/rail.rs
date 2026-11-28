@@ -1,6 +1,7 @@
 use super::invalid;
 use super::windows::Windows;
 use super::{
+    active,
     mcs::{Incoming, Joined},
     DESKTOP_HEIGHT, DESKTOP_WIDTH,
 };
@@ -115,6 +116,7 @@ impl Client {
             return Err(invalid("RAIL launch string exceeds the protocol limits"));
         }
         let mut request = Vec::new();
+        // Flags zero selects executable launch for both published aliases and executable paths.
         for value in [0, program.len() as u16, 0, arguments.len() as u16] {
             request.extend_from_slice(&value.to_le_bytes());
         }
@@ -187,6 +189,7 @@ impl Client {
         match joined.receive_data(stream)? {
             Incoming::Channel(id, data) if id == channel => self.push_chunk(&data),
             Incoming::Channel(id, data) if id == joined.global_channel => {
+                active::check_server_error(&data)?;
                 self.windows.receive(&data)
             }
             Incoming::FastPath(update) => self.fast_path(&update),

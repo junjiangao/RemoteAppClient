@@ -216,8 +216,65 @@ pub fn application_program(program: &str) -> Result<String, String> {
         return Err("expected a nonempty application alias".to_owned());
     }
     if program.starts_with("||") || program.contains([':', '/', '\\']) {
-        Ok(program.to_owned())
+        Ok(windows_program_path(program).unwrap_or_else(|_| program.to_owned()))
     } else {
         Ok(format!("||{}", program))
+    }
+}
+
+pub fn windows_program_path(program: &str) -> Result<String, String> {
+    validate_value("Windows program path", program)?;
+    let path = program.replace('/', "\\");
+    if path.ends_with('\\') || path.contains('"') || path.starts_with(r"\\.\") {
+        return Err("expected an absolute Windows executable path".to_owned());
+    }
+    let prefix = path.strip_prefix(r"\\?\");
+    let drive = prefix.unwrap_or(&path).as_bytes();
+    let has_drive = drive.len() > 3 && drive[0].is_ascii_alphabetic() && drive[1..3] == *b":\\";
+    let unc = match prefix {
+        Some(rest) => rest
+            .get(..4)
+            .filter(|part| part.eq_ignore_ascii_case("UNC\\"))
+            .map(|_| &rest[4..]),
+        None => path.strip_prefix(r"\\"),
+    };
+    let has_share = unc.map_or(false, |rest| {
+        let mut components = rest.splitn(3, '\\');
+        (0..3).all(|_| components.next().map_or(false, |part| !part.is_empty()))
+    });
+    if has_drive || has_share {
+        Ok(path)
+    } else {
+        Err("expected a drive-qualified or UNC Windows executable path".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_program_path;
+
+    #[test]
+    fn accepts_windows_absolute_paths_and_preserves_spaces_and_unicode() {
+        let path = "c:/Program Files/工具/Player.exe";
+        assert_eq!(
+            windows_program_path(path).unwrap(),
+            r"c:\Program Files\工具\Player.exe"
+        );
+        for path in [
+            r"\\host\share\app.exe",
+            r"\\?\D:\Tools\app.exe",
+            r"\\?\UNC\host\share\app.exe",
+        ] {
+            assert_eq!(windows_program_path(path).unwrap(), path);
+        }
+        for path in [
+            r"C:app.exe",
+            r"\app.exe",
+            "app.exe",
+            r"\\host\share",
+            r"\\.\pipe\app",
+        ] {
+            assert!(windows_program_path(path).is_err(), "{}", path);
+        }
     }
 }

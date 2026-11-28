@@ -1,12 +1,14 @@
-use super::transport::{Deadline, Socket, READABLE, WRITABLE};
+use super::transport::{wait_activity, Activity, Deadline, Socket, READABLE, WRITABLE};
 use std::ffi::{CStr, CString};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use std::os::raw::{c_char, c_int, c_long, c_ulong, c_void};
-use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+use std::os::unix::{
+    ffi::OsStrExt,
+    io::{AsRawFd, RawFd},
+};
 use std::path::Path;
 use std::ptr::{self, NonNull};
-use std::time::Duration;
 
 const SSL_VERIFY_PEER: c_int = 1;
 const SSL_ERROR_WANT_READ: c_int = 2;
@@ -135,15 +137,9 @@ impl Stream {
         self.socket.deadline = deadline;
     }
 
-    pub fn wait_for_input(&self, timeout: Duration) -> io::Result<bool> {
-        if unsafe { SSL_pending(self.ssl.as_ptr()) } > 0 {
-            return Ok(true);
-        }
-        match Deadline::after(timeout).poll(self.socket.as_raw_fd(), READABLE) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(false),
-            Err(error) => Err(error),
-        }
+    pub fn wait_for_activity(&self, queue: Option<RawFd>) -> io::Result<Activity> {
+        let tls_buffered = unsafe { SSL_pending(self.ssl.as_ptr()) } > 0;
+        wait_activity(self.socket.as_raw_fd(), queue, tls_buffered)
     }
 
     pub fn connect(socket: Socket, host: &str, ca_file: Option<&Path>) -> io::Result<Self> {

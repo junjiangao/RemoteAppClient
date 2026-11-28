@@ -202,6 +202,26 @@ fn opens_utf16_remote_app_without_forwarding_local_options_or_secrets() {
 }
 
 #[test]
+fn launches_an_explicit_windows_path_with_separate_arguments() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .client("2.11.7")
+        .args([
+            "app",
+            "rds.example.test",
+            "--path",
+            "D:/Program Files/工具/Player.exe",
+            "--args",
+            r#""D:\Media\样例 file.mp3""#,
+        ])
+        .output()
+        .unwrap();
+    let launch = profile_and_args(output);
+    assert!(launch.contains("remoteapplicationprogram:s:D:\\Program Files\\工具\\Player.exe\r\n"));
+    assert!(launch.contains("remoteapplicationcmdline:s:\"D:\\Media\\样例 file.mp3\"\r\n"));
+}
+
+#[test]
 fn rejects_remote_app_profile_missing_the_program() {
     let fixture = Fixture::new();
     let profile = fixture.path.join("broken.rdp");

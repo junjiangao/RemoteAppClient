@@ -9,6 +9,23 @@ use std::time::{Duration, Instant};
 pub const READABLE: c_short = 1;
 pub const WRITABLE: c_short = 4;
 
+#[derive(Clone, Copy)]
+pub struct Keepalive {
+    pub idle: u16,
+    pub interval: u16,
+    pub probes: u8,
+}
+
+impl Default for Keepalive {
+    fn default() -> Self {
+        Self {
+            idle: 30,
+            interval: 10,
+            probes: 3,
+        }
+    }
+}
+
 #[repr(C)]
 struct PollFd {
     fd: RawFd,
@@ -66,6 +83,50 @@ impl Deadline {
     }
 }
 
+pub struct Activity {
+    pub socket: bool,
+    pub queue: bool,
+}
+
+pub fn wait_activity(
+    socket: RawFd,
+    queue: Option<RawFd>,
+    tls_buffered: bool,
+) -> io::Result<Activity> {
+    let mut descriptors = [
+        PollFd {
+            fd: socket,
+            events: READABLE,
+            revents: 0,
+        },
+        PollFd {
+            fd: queue.unwrap_or(-1),
+            events: READABLE,
+            revents: 0,
+        },
+    ];
+    let timeout = if tls_buffered {
+        0
+    } else if queue.is_some() {
+        -1
+    } else {
+        100
+    };
+    loop {
+        let ready = unsafe { poll(descriptors.as_mut_ptr(), 2, timeout) };
+        if ready >= 0 {
+            return Ok(Activity {
+                socket: tls_buffered || descriptors[0].revents != 0,
+                queue: queue.is_none() || descriptors[1].revents != 0,
+            });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 pub struct Socket {
     stream: TcpStream,
     pub deadline: Deadline,
@@ -95,7 +156,7 @@ impl Socket {
         self.stream.local_addr()
     }
 
-    pub fn enable_keepalive(&self) -> io::Result<()> {
+    pub fn enable_keepalive(&self, settings: Keepalive) -> io::Result<()> {
         const SOL_SOCKET: c_int = 1;
         const SO_KEEPALIVE: c_int = 9;
         const IPPROTO_TCP: c_int = 6;
@@ -103,9 +164,9 @@ impl Socket {
         const TCP_KEEPINTVL: c_int = 5;
         const TCP_KEEPCNT: c_int = 6;
         for (level, option, value) in [
-            (IPPROTO_TCP, TCP_KEEPIDLE, 30),
-            (IPPROTO_TCP, TCP_KEEPINTVL, 10),
-            (IPPROTO_TCP, TCP_KEEPCNT, 3),
+            (IPPROTO_TCP, TCP_KEEPIDLE, c_int::from(settings.idle)),
+            (IPPROTO_TCP, TCP_KEEPINTVL, c_int::from(settings.interval)),
+            (IPPROTO_TCP, TCP_KEEPCNT, c_int::from(settings.probes)),
             (SOL_SOCKET, SO_KEEPALIVE, 1),
         ] {
             let status = unsafe {

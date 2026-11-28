@@ -8,10 +8,11 @@ mod windows;
 use crate::session::{Application, Endpoint};
 use crate::shared::{self, NativeRequest, Owner};
 use std::io::{self, Read, Write};
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
-use transport::{Deadline, Socket};
+use std::time::{Duration, Instant};
+use transport::{Deadline, Keepalive, Socket};
 
 const PROTOCOL_RDP: u32 = 0;
 const PROTOCOL_SSL: u32 = 1;
@@ -32,6 +33,7 @@ pub struct Timing {
     pub connect: Duration,
     pub response: Duration,
     pub retries: u8,
+    pub keepalive: Keepalive,
 }
 
 impl Default for Timing {
@@ -40,6 +42,7 @@ impl Default for Timing {
             connect: Duration::from_secs(10),
             response: Duration::from_secs(10),
             retries: 2,
+            keepalive: Keepalive::default(),
         }
     }
 }
@@ -75,8 +78,8 @@ pub fn probe(
             endpoint.host(),
             depth,
             ca_file,
-            !launches.is_empty(),
-            owner.is_some(),
+            !launches.is_empty() || owner.is_some(),
+            owner.as_ref().map(|_| timing.keepalive),
             Deadline::after(timing.connect),
         ) {
             Ok(connection) => break connection,
@@ -129,6 +132,11 @@ pub fn probe(
                 timing.response,
             )?;
             if let Some(owner) = owner {
+                let started = Instant::now();
+                println!(
+                    "Native session held. TCP keepalive after {} s idle, {} s between probes, {} probes.",
+                    timing.keepalive.idle, timing.keepalive.interval, timing.keepalive.probes,
+                );
                 hold_rail(
                     &mut stream,
                     &mut rail,
@@ -136,7 +144,14 @@ pub fn probe(
                     channel,
                     owner,
                     timing.response,
-                )?;
+                )
+                .map_err(|error| {
+                    format!(
+                        "native session ended after {} s: {}",
+                        started.elapsed().as_secs(),
+                        error
+                    )
+                })?;
             }
             Ok(i32::from(rejected))
         }
@@ -149,14 +164,14 @@ fn establish(
     depth: ProbeDepth,
     ca_file: Option<&Path>,
     remote_app: bool,
-    keep_alive: bool,
+    keepalive: Option<Keepalive>,
     deadline: Deadline,
 ) -> io::Result<Established> {
     let mut stream =
         Socket::connect(address, deadline).map_err(|err| context("TCP connection", err))?;
-    if keep_alive {
+    if let Some(keepalive) = keepalive {
         stream
-            .enable_keepalive()
+            .enable_keepalive(keepalive)
             .map_err(|err| context("configure TCP keepalive", err))?;
     }
     let requested = if matches!(depth, ProbeDepth::Mcs | ProbeDepth::Active) {
@@ -222,8 +237,24 @@ fn hold_rail(
     owner: &mut Owner,
     timeout: Duration,
 ) -> Result<(), String> {
+    let mut watch = match owner.watch_queue() {
+        Ok(watch) => Some(watch),
+        Err(error) => {
+            eprintln!(
+                "could not watch native queue: {}. Using short polling.",
+                error
+            );
+            None
+        }
+    };
+    let mut queue_ready = true;
     loop {
-        if let Some(requests) = owner.read_current_batch()? {
+        let requests = if queue_ready {
+            owner.read_current_batch()?
+        } else {
+            None
+        };
+        if let Some(requests) = requests {
             for request in requests {
                 // Advance first so any request that might reach the peer is never replayed.
                 owner.advance_app();
@@ -242,10 +273,20 @@ fn hold_rail(
                 }
             }
             owner.advance_batch()?;
-        } else if stream
-            .wait_for_input(Duration::from_millis(100))
-            .map_err(|err| format!("wait for RDP traffic: {}", err))?
-        {
+            continue;
+        }
+        let activity = stream
+            .wait_for_activity(watch.as_ref().map(AsRawFd::as_raw_fd))
+            .map_err(|err| format!("wait for RDP traffic or launch requests: {}", err))?;
+        queue_ready = activity.queue;
+        if queue_ready {
+            if let Some(queue) = &mut watch {
+                queue
+                    .drain()
+                    .map_err(|err| format!("read queue notification: {}", err))?;
+            }
+        }
+        if activity.socket {
             stream.set_deadline(Deadline::after(timeout));
             rail.idle(stream, joined, channel)
                 .map_err(|err| format!("RAIL session ended: {}", err))?;

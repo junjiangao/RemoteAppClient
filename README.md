@@ -11,7 +11,10 @@ remoteapp-client probe rds.example.net
 remoteapp-client probe rds.example.net --tls --ca-file ./rdp-ca.pem
 remoteapp-client probe rds.example.net --active
 remoteapp-client probe rds.example.net --active --launch calc --launch notepad --args 'C:\Notes.txt'
+remoteapp-client probe rds.example.net --active --path 'C:\Program Files\Tools\Viewer.exe' --args '"D:\Docs\报告 1.pdf"'
 ```
+
+路径由 Windows 服务端解析。程序须符合 RDS 发布策略和远端账户的执行权限。
 
 | 选项 | 测试范围 |
 | --- | --- |
@@ -20,7 +23,11 @@ remoteapp-client probe rds.example.net --active --launch calc --launch notepad -
 | `--mcs` | 在允许 TLS 登录的服务器上交换 MCS/GCC 基础设置，加入用户通道和全局通道。 |
 | `--active` | 在允许 TLS 登录、直接返回 `STATUS_VALID_CLIENT` 的服务器上完成基础能力交换和会话激活。该测试以空凭据交换客户端设置。 |
 | `--launch APP` | 配合 `--active` 测试 RAIL 应用启动请求。可重复指定应用，`--args` 绑定前一个应用。输出每个请求的服务端返回码。 |
-| `--keep-alive` | 保持测试连接和应用启动队列。后续命令可用相同地址和 CA 配置，向已有连接提交单个或多个应用。服务端返回码由持有连接的进程输出。 |
+| `--path EXE` | 直接指定 Windows 服务端的绝对程序路径，支持盘符路径和 UNC 路径。可与别名混用，`--args` 绑定前一个程序。 |
+| `--keep-alive` | 保持测试连接和应用启动队列，可先建立空会话。后续命令可用相同地址和 CA 配置，向已有连接提交单个或多个应用。服务端返回码由持有连接的进程输出。 |
+| `--keepalive-idle SECONDS` | TCP 开始探测前的空闲时间，默认 30 秒。 |
+| `--keepalive-interval SECONDS` | 连续未收到回应时的 TCP 探测间隔，默认 10 秒。 |
+| `--keepalive-probes COUNT` | 判定对端无响应前容许的连续失败探测次数，默认 3 次。 |
 | `--close-window ID` | 向已有自研会话提交单窗口关闭请求。使用会话日志中 `RAIL window … created` 的 ID，接受十进制或 `0x` 十六进制。 |
 | `--ca-file FILE` | 为 TLS 连接使用指定的 PEM CA 证书文件。默认使用系统 CA。提交关闭请求时使用与会话相同的 CA 配置。 |
 | `--connect-timeout SECONDS` | 每次建立连接的总时限，覆盖 DNS、TCP、TLS 和所选协议阶段，默认 10 秒。 |
@@ -30,12 +37,14 @@ remoteapp-client probe rds.example.net --active --launch calc --launch notepad -
 以下两个命令可在不同终端执行。第一个进程保持连接，第二个向同一会话提交请求。
 
 ```sh
-remoteapp-client probe rds.example.net --active --keep-alive --launch calc
-remoteapp-client probe rds.example.net --active --keep-alive --launch notepad --args 'C:\Notes.txt'
+remoteapp-client probe rds.example.net --active --keep-alive --keepalive-idle 30
+remoteapp-client probe rds.example.net --active --keep-alive --path 'C:\Windows\System32\notepad.exe' --args 'C:\Notes.txt'
 remoteapp-client probe rds.example.net --close-window 0x32
 ```
 
 安全协议拒绝、证书校验失败和无效报文会立即结束。RAIL 请求发出后发生连接故障或回执超时，日志标记该请求为 `outcome unknown`，未发送的队列请求为 `not sent`。这条连接随后结束，避免再次发送可能已经在服务端执行的启动请求。共享测试连接启用 TCP keepalive 来检测无响应的对端。
+
+持续连接的空闲期独立于握手和单请求时限。TCP 参数在创建会话时生效。队列批次处理完即删除，客户端空闲时等待网络或新任务事件。Windows 服务端的会话时限仍由 RDS 策略决定，服务端报告空闲或活动时限时会显示具体原因。
 
 测试模式可验证服务端的启动回执，以及慢路径或快速路径 Orders Update 中的 RAIL 窗口创建和删除事件。关闭确认以服务端的删除事件为准。开发分支仍需实现 CredSSP、RDS 许可证申请、图形渲染、输入和本地窗口映射。FreeRDP 用于参考和互操作对照。当前开发分支的桌面和应用命令沿用下面的发布版后端。
 
@@ -87,6 +96,7 @@ remoteapp-client app rds.example.net calc -u alice
 
 # 在另一个终端随时追加一个或多个应用
 remoteapp-client app rds.example.net notepad -u alice --args 'C:\Notes.txt'
+remoteapp-client app rds.example.net --path 'C:\Program Files\Tools\Viewer.exe' -u alice
 remoteapp-client app rds.example.net paint wordpad -u alice
 
 # 用 .rdp 保存服务器、账号和路由，也可以打开应用自带的 .rdp
@@ -96,7 +106,7 @@ remoteapp-client open ./Calculator.rdp './Text Editor.rdp'
 
 首次命令在当前终端建立 RDP 会话并处理认证。后续命令按服务器、账号、网关、连接代理路由和本地 X11 显示环境匹配会话，提交启动请求后返回。首次命令跟随会话运行。多个 `.rdp` 文件在同一次打开时需使用相同的连接设置。应用以独立窗口运行，服务器拒绝某个应用后会继续处理队列。会话断开时该会话内的窗口会一起关闭。
 
-`app` 接受发布别名和 Windows 路径，普通别名自动加上 `||`。用 `-u`、`-d`、`-g` 指定账号、域和网关。`--args` 接收前一个应用的 Windows 命令行字符串。`connect --app` 与 `--app-args` 写法仍可使用。剪贴板、性能和日志选项由首次连接确定，应用实际是否启动请查看会话日志。
+`app` 接受发布别名和 Windows 路径，普通别名自动加上 `||`。用 `--path` 显式提交远端盘符路径或 UNC 路径。Windows 服务端会按发布名单、应用参数规则和运行账户权限决定是否允许执行。用 `-u`、`-d`、`-g` 指定账号、域和网关。`--args` 接收前一个应用的 Windows 命令行字符串。`connect --app` 与 `--app-args` 写法仍可使用。剪贴板、性能和日志选项由首次连接确定，应用实际是否启动请查看会话日志。
 
 ### 构建共享会话后端
 

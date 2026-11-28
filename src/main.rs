@@ -5,7 +5,9 @@ mod session;
 mod shared;
 
 use backend::{Backend, Certificate, LogLevel, Performance, RunOptions};
-use session::{application_program, validate_value, Application, Gateway, Session};
+use session::{
+    application_program, validate_value, windows_program_path, Application, Gateway, Session,
+};
 use std::env;
 use std::ffi::OsString;
 use std::os::unix::{ffi::OsStrExt, process::ExitStatusExt};
@@ -19,7 +21,7 @@ Usage:
   remoteapp-client app --profile FILE.rdp APP [APP ...] [OPTIONS]
   remoteapp-client open FILE.rdp [FILE.rdp ...] [OPTIONS]
   remoteapp-client probe HOST[:PORT] [--tls | --mcs | --active] [--ca-file FILE]
-  remoteapp-client probe HOST[:PORT] --active --launch APP [--args ARGS] ... [--keep-alive]
+  remoteapp-client probe HOST[:PORT] --active [--launch APP | --path EXE] [--args ARGS] ... [--keep-alive]
   remoteapp-client probe HOST[:PORT] --close-window ID [--ca-file FILE]
   remoteapp-client doctor
 
@@ -29,6 +31,7 @@ Options:
   -g, --gateway HOST  Route through an RD Gateway (optional port)
   --load-balance-info TOKEN  Use the RD Connection Broker routing token
   --app PROGRAM       Published alias or Windows path. Repeat to run multiple apps
+  --path EXE          Absolute path to a program on the Windows server
   --args ARGS         Windows command line for the preceding app (--app-args)
   --standalone        Run one RemoteApp with a stock FreeRDP backend
   --size WIDTHxHEIGHT Desktop dimensions, for example 1280x800
@@ -46,6 +49,9 @@ Native probe options:
   --connect-timeout SECONDS   Deadline for each setup attempt (default 10)
   --response-timeout SECONDS  Deadline for each RAIL launch result (default 10)
   --retries COUNT             Additional transient setup retries (default 2)
+  --keepalive-idle SECONDS    TCP idle time before probes (default 30)
+  --keepalive-interval SECONDS  Time between TCP probes (default 10)
+  --keepalive-probes COUNT    Unanswered probes before disconnect (default 3)
 
 Start one app or a batch. Later launches with the same connection settings
 reuse the running session. Use the RemoteAppClient FreeRDP backend for sharing.
@@ -118,6 +124,7 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
     let mut launches = Vec::<Application>::new();
     let mut close_window = None;
     let mut keep_alive = false;
+    let mut configured_keepalive = false;
     let mut timing = native_rdp::Timing::default();
     while let Some(option) = args.next() {
         match option.to_str() {
@@ -128,6 +135,19 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             Some("--mcs") => depth = ProbeDepth::Mcs,
             Some("--active") => depth = ProbeDepth::Active,
             Some("--keep-alive") => keep_alive = true,
+            Some(option @ ("--keepalive-idle" | "--keepalive-interval" | "--keepalive-probes")) => {
+                configured_keepalive = true;
+                match option {
+                    "--keepalive-idle" => {
+                        timing.keepalive.idle = probe_number(&mut args, option, 1, 32767)? as u16
+                    }
+                    "--keepalive-interval" => {
+                        timing.keepalive.interval =
+                            probe_number(&mut args, option, 1, 32767)? as u16
+                    }
+                    _ => timing.keepalive.probes = probe_number(&mut args, option, 1, 127)? as u8,
+                }
+            }
             Some("--connect-timeout") => {
                 timing.connect = std::time::Duration::from_secs(probe_number(
                     &mut args,
@@ -163,13 +183,17 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             Some("--ca-file") if ca_file.is_none() => {
                 ca_file = Some(args.next().ok_or("--ca-file requires a PEM file")?);
             }
-            Some("--launch") => {
+            Some(option @ ("--launch" | "--path")) => {
                 let program = args
                     .next()
                     .and_then(|value| value.into_string().ok())
-                    .ok_or("--launch requires a UTF-8 application alias or path")?;
+                    .ok_or_else(|| format!("{} requires a UTF-8 program value", option))?;
                 launches.push(Application {
-                    program: application_program(&program)?,
+                    program: if option == "--path" {
+                        windows_program_path(&program)?
+                    } else {
+                        application_program(&program)?
+                    },
                     arguments: None,
                     name: None,
                 });
@@ -177,7 +201,7 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             Some("--args") => {
                 let app = launches
                     .last_mut()
-                    .ok_or("--args requires a preceding --launch")?;
+                    .ok_or("--args requires a preceding --launch or --path")?;
                 if app.arguments.is_some() {
                     return Err("a launch may have only one --args value".to_owned());
                 }
@@ -192,6 +216,9 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
         }
     }
     let ca_file = ca_file.as_ref().map(Path::new);
+    if configured_keepalive && !keep_alive {
+        return Err("TCP keepalive settings require --keep-alive".to_owned());
+    }
     if let Some(id) = close_window {
         if depth != ProbeDepth::Negotiation || !launches.is_empty() || keep_alive {
             return Err(
@@ -207,18 +234,22 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
         return Err("--ca-file requires --tls, --mcs, or --active".to_owned());
     }
     if !launches.is_empty() && depth != ProbeDepth::Active {
-        return Err("--launch requires --active".to_owned());
+        return Err("--launch and --path require --active".to_owned());
     }
-    if keep_alive && launches.is_empty() {
-        return Err("--keep-alive requires at least one --launch".to_owned());
+    if keep_alive && depth != ProbeDepth::Active {
+        return Err("--keep-alive requires --active".to_owned());
     }
     if keep_alive {
         let mut owner = match shared::open_native(&endpoint, ca_file, &launches)? {
             shared::SessionAccess::Submitted => {
-                println!(
-                    "Submitted {} launch request(s) to the native session.",
-                    launches.len()
-                );
+                if launches.is_empty() {
+                    println!("Native session already held for this endpoint.");
+                } else {
+                    println!(
+                        "Submitted {} launch request(s) to the native session.",
+                        launches.len()
+                    );
+                }
                 return Ok(0);
             }
             shared::SessionAccess::Leader(owner) => owner,
@@ -227,7 +258,7 @@ fn probe(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
             &endpoint,
             depth,
             ca_file,
-            &launches[..1],
+            &launches[..launches.len().min(1)],
             Some(&mut owner),
             &timing,
         );
@@ -405,11 +436,18 @@ fn apply_options(
                     reuse_credentials: None,
                 })
             }
-            "--app" if entry != Entry::Open => options.apps.push(Application {
-                program: value()?,
-                arguments: pending_app_args.take(),
-                name: None,
-            }),
+            "--app" | "--path" if entry != Entry::Open => {
+                let program = value()?;
+                options.apps.push(Application {
+                    program: if option == "--path" {
+                        windows_program_path(&program)?
+                    } else {
+                        program
+                    },
+                    arguments: pending_app_args.take(),
+                    name: None,
+                });
+            }
             "--args" | "--app-args" if entry != Entry::Open => {
                 let value = value()?;
                 if let Some(app) = options.apps.last_mut() {
@@ -418,7 +456,7 @@ fn apply_options(
                     pending_app_args = Some(value);
                 }
             }
-            "--app" | "--args" | "--app-args" => {
+            "--app" | "--path" | "--args" | "--app-args" => {
                 return Err(format!("{} is available with app or connect", option));
             }
             "--standalone" => options.standalone = true,
