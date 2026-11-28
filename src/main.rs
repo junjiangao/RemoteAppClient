@@ -18,7 +18,7 @@ Usage:
   remoteapp-client app HOST[:PORT] APP [APP ...] [OPTIONS]
   remoteapp-client app --profile FILE.rdp APP [APP ...] [OPTIONS]
   remoteapp-client open FILE.rdp [FILE.rdp ...] [OPTIONS]
-  remoteapp-client probe HOST[:PORT]
+  remoteapp-client probe HOST[:PORT] [--tls | --mcs | --active] [--ca-file FILE]
   remoteapp-client doctor
 
 Options:
@@ -60,27 +60,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
         None if subcommand.is_none() => print!("{}", HELP),
         Some("--help" | "-h" | "help") => print!("{}", HELP),
         Some("--version" | "-V") => println!("remoteapp-client {}", env!("CARGO_PKG_VERSION")),
-        Some("probe") => {
-            let destination = args.next().ok_or("probe requires HOST[:PORT]")?;
-            if destination == "--help" || destination == "-h" {
-                print!("{}", HELP);
-                return Ok(0);
-            }
-            if args.next().is_some() {
-                return Err("probe takes exactly one destination".to_owned());
-            }
-            let address = destination
-                .to_str()
-                .ok_or("host must be valid UTF-8")?
-                .parse::<session::Endpoint>()?
-                .with_default_port(3389)
-                .address();
-            let security = native_rdp::probe(&address)?;
-            println!(
-                "{} selected {}. Probe stopped before authentication.",
-                address, security
-            );
-        }
+        Some("probe") => probe(args)?,
         Some("doctor") => {
             if args.next().is_some() {
                 return Err("doctor takes no arguments".to_owned());
@@ -111,6 +91,43 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<i32, String> {
         _ => return Err("unknown command. See --help.".to_owned()),
     }
     Ok(0)
+}
+
+fn probe(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
+    use native_rdp::ProbeDepth;
+
+    let destination = args.next().ok_or("probe requires HOST[:PORT]")?;
+    if destination == "--help" || destination == "-h" {
+        print!("{}", HELP);
+        return Ok(());
+    }
+    let endpoint = destination
+        .to_str()
+        .ok_or("host must be valid UTF-8")?
+        .parse::<session::Endpoint>()?
+        .with_default_port(3389);
+    let mut depth = ProbeDepth::Negotiation;
+    let mut ca_file = None;
+    while let Some(option) = args.next() {
+        match option.to_str() {
+            Some("--tls" | "--mcs" | "--active") if depth != ProbeDepth::Negotiation => {
+                return Err("select at most one of --tls, --mcs, and --active".to_owned());
+            }
+            Some("--tls") => depth = ProbeDepth::Tls,
+            Some("--mcs") => depth = ProbeDepth::Mcs,
+            Some("--active") => depth = ProbeDepth::Active,
+            Some("--ca-file") if ca_file.is_none() => {
+                ca_file = Some(args.next().ok_or("--ca-file requires a PEM file")?);
+            }
+            _ => return Err(format!("unexpected probe option {:?}", option)),
+        }
+    }
+    if ca_file.is_some() && depth == ProbeDepth::Negotiation {
+        return Err("--ca-file requires --tls, --mcs, or --active".to_owned());
+    }
+    let report = native_rdp::probe(&endpoint, depth, ca_file.as_ref().map(Path::new))?;
+    println!("{}", report);
+    Ok(())
 }
 
 fn connect(destination: OsString, args: &[OsString]) -> Result<i32, String> {

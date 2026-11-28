@@ -1,5 +1,11 @@
+mod active;
+mod mcs;
+mod tls;
+
+use crate::session::Endpoint;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -7,21 +13,79 @@ const PROTOCOL_RDP: u32 = 0;
 const PROTOCOL_SSL: u32 = 1;
 const PROTOCOL_HYBRID: u32 = 2;
 const PROTOCOL_HYBRID_EX: u32 = 8;
+const DESKTOP_WIDTH: u16 = 1024;
+const DESKTOP_HEIGHT: u16 = 768;
 
-pub fn probe(address: &str) -> Result<&'static str, String> {
+#[derive(Copy, Clone, PartialEq)]
+pub enum ProbeDepth {
+    Negotiation,
+    Tls,
+    Mcs,
+    Active,
+}
+
+pub fn probe(
+    endpoint: &Endpoint,
+    depth: ProbeDepth,
+    ca_file: Option<&Path>,
+) -> Result<String, String> {
+    let address = endpoint.address();
+    let mut stream = connect_socket(&address)?;
+    // CredSSP must complete before MCS on servers using NLA.
+    let requested = if matches!(depth, ProbeDepth::Mcs | ProbeDepth::Active) {
+        PROTOCOL_SSL
+    } else {
+        PROTOCOL_SSL | PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX
+    };
+    let selected = negotiate(&mut stream, requested)
+        .map_err(|err| format!("RDP negotiation with {}: {}", address, err))?;
+    let result = format!("{} selected {}.", address, protocol_name(selected));
+    if depth == ProbeDepth::Negotiation {
+        return Ok(format!("{} Probe stopped before authentication.", result));
+    }
+    if selected == PROTOCOL_RDP {
+        return Err(format!("{} This probe requires TLS.", result));
+    }
+
+    let local_address = stream
+        .local_addr()
+        .map_err(|err| format!("get local address: {}", err))?;
+    let mut stream = tls::Stream::connect(stream, endpoint.host(), ca_file)
+        .map_err(|err| format!("TLS with {}: {}", address, err))?;
+    if depth == ProbeDepth::Tls {
+        return Ok(format!(
+            "{} TLS established and server identity verified.",
+            result
+        ));
+    }
+
+    let joined = mcs::connect(&mut stream, selected)
+        .map_err(|err| format!("MCS with {}: {}", address, err))?;
+    let result = format!(
+        "{} TLS verified. MCS joined user channel {} and global channel {}.",
+        result, joined.user_id, joined.global_channel,
+    );
+    if depth == ProbeDepth::Mcs {
+        return Ok(result);
+    }
+    let share_id = active::activate(&mut stream, &joined, local_address.ip())
+        .map_err(|err| format!("RDP activation with {}: {}", address, err))?;
+    Ok(format!("{} RDP share {:#x} activated.", result, share_id))
+}
+
+fn connect_socket(address: &str) -> Result<TcpStream, String> {
     let addresses = address
         .to_socket_addrs()
         .map_err(|err| format!("resolve {}: {}", address, err))?;
     let mut last_error = None;
     for addr in addresses {
         match TcpStream::connect_timeout(&addr, TIMEOUT) {
-            Ok(mut stream) => {
+            Ok(stream) => {
                 stream
                     .set_read_timeout(Some(TIMEOUT))
                     .and_then(|_| stream.set_write_timeout(Some(TIMEOUT)))
                     .map_err(|err| format!("set socket timeouts: {}", err))?;
-                return negotiate(&mut stream)
-                    .map_err(|err| format!("RDP negotiation with {}: {}", address, err));
+                return Ok(stream);
             }
             Err(err) => last_error = Some(err),
         }
@@ -32,9 +96,17 @@ pub fn probe(address: &str) -> Result<&'static str, String> {
     }
 }
 
-fn negotiate(stream: &mut TcpStream) -> Result<&'static str, String> {
+fn protocol_name(protocol: u32) -> &'static str {
+    match protocol {
+        PROTOCOL_SSL => "TLS",
+        PROTOCOL_HYBRID => "CredSSP (NLA)",
+        PROTOCOL_HYBRID_EX => "CredSSP (NLA) with Early User Authorization",
+        _ => "Standard RDP Security",
+    }
+}
+
+fn negotiate(stream: &mut TcpStream, protocols: u32) -> Result<u32, String> {
     // [MS-RDPBCGR] 2.2.1.1: TPKT, X.224 Connection Request, RDP_NEG_REQ.
-    let protocols = PROTOCOL_SSL | PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX;
     let mut request = [
         3, 0, 0, 19, // TPKT header
         14, 0xe0, 0, 0, 0, 0, 0, // X.224 Class 0 Connection Request
@@ -65,7 +137,7 @@ fn negotiate(stream: &mut TcpStream) -> Result<&'static str, String> {
     }
     let negotiation = &confirm[7..];
     if negotiation.is_empty() {
-        return Ok("Standard RDP Security");
+        return Ok(PROTOCOL_RDP);
     }
     if negotiation[2..4] != [8, 0] {
         return Err("invalid RDP negotiation packet length".to_owned());
@@ -78,16 +150,15 @@ fn negotiate(stream: &mut TcpStream) -> Result<&'static str, String> {
         negotiation[7],
     ]);
     match negotiation[0] {
-        2 => match protocol {
-            PROTOCOL_RDP => Ok("Standard RDP Security"),
-            PROTOCOL_SSL => Ok("TLS"),
-            PROTOCOL_HYBRID => Ok("CredSSP (NLA)"),
-            PROTOCOL_HYBRID_EX => Ok("CredSSP (NLA) with Early User Authorization"),
-            _ => Err(format!(
-                "server selected an unrequested security protocol ({:#x})",
-                protocol
-            )),
-        },
+        2 if protocol == PROTOCOL_RDP
+            || (protocol.is_power_of_two() && protocol & protocols != 0) =>
+        {
+            Ok(protocol)
+        }
+        2 => Err(format!(
+            "server selected an unrequested security protocol ({:#x})",
+            protocol
+        )),
         3 => {
             let reason = match protocol {
                 1 => "TLS or CredSSP required",

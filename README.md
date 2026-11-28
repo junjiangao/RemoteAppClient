@@ -2,15 +2,25 @@
 
 在 Linux 上连接 Windows 远程桌面，或以独立窗口运行服务器发布的 RemoteApp。Rust CLI 负责连接参数、微软 `.rdp` 文件导入和后端进程管理。系统安装的 FreeRDP X11 客户端负责 RDP、NLA/TLS、RAIL 及图形窗口。支持 X11 和启用 XWayland 的 Wayland 会话。
 
-## 自研 RDP 连接协商
+## 自研 RDP 连接测试
 
-开发分支上的 `remoteapp-client probe HOST[:PORT]` 直接连接 RDP 服务器，按微软 [MS-RDPBCGR](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/13757f8f-66db-4273-9d2c-385c33b1e483) 规范用 Rust 发送 TPKT/X.224 请求并报告服务器选定的安全协议或拒绝原因。默认端口为 3389。此命令可在无 FreeRDP、无图形环境的系统上运行，完成初始协商后即关闭连接。
+开发分支的 `probe` 命令直接连到服务器，按微软 [MS-RDPBCGR](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/023f1e69-cfe8-4ee6-9ee0-7e759fb4e4ee) 规范执行连接测试。默认端口为 3389。此命令可在没有 FreeRDP 和图形环境的系统上运行。
 
 ```sh
 remoteapp-client probe rds.example.net
+remoteapp-client probe rds.example.net --tls --ca-file ./rdp-ca.pem
+remoteapp-client probe rds.example.net --active
 ```
 
-自研客户端接下来需要实现 TLS/CredSSP 登录、RDP 会话激活、显示与输入，以及共享会话中的 RAIL 和窗口绘制。其协议依据为微软规范，FreeRDP 用于参考和互操作对照。当前开发分支的桌面和应用命令仍使用下面的发布版后端。
+| 选项 | 测试范围 |
+| --- | --- |
+| 默认 | TPKT/X.224 和安全协议协商，包括服务端拒绝原因。 |
+| `--tls` | TLS 1.2 或更新版本，校验证书信任链和服务器 DNS 名称或 IP 地址。支持选择 CredSSP 的服务器，完成 TLS 握手后结束。 |
+| `--mcs` | 在允许 TLS 登录的服务器上交换 MCS/GCC 基础设置，加入用户通道和全局通道。 |
+| `--active` | 在允许 TLS 登录、直接返回 `STATUS_VALID_CLIENT` 的服务器上完成基础能力交换和会话激活。该测试以空凭据交换客户端设置。 |
+| `--ca-file FILE` | 为 `--tls`、`--mcs` 或 `--active` 使用指定的 PEM CA 证书文件。默认使用系统 CA。 |
+
+开发分支仍需实现 CredSSP、RDS 许可证申请、显示与输入，以及 RAIL。FreeRDP 用于参考和互操作对照。当前开发分支的桌面和应用命令沿用下面的发布版后端。
 
 ## 安装
 
@@ -22,7 +32,7 @@ remoteapp-client probe rds.example.net
 
 发行版 FreeRDP 可用于完整桌面和 `--standalone` 单应用。共享会话使用下文的 `xfreerdp-remoteapp` 后端。Debian 10 的软件包已归档。
 
-构建需要 Rust 1.63 或更新版本和系统链接器。项目无第三方 Rust 依赖，可离线构建。若要把 GNU/Linux 构建产物部署到 Debian 10，请在 Debian 10 或 glibc 2.28 构建环境中编译。
+构建需要 Rust 1.63 或更新版本、系统链接器和 OpenSSL 开发库（Debian 上为 `libssl-dev`）。项目无第三方 Rust 依赖，可离线构建。部署到 Debian 10 时，在 Debian 10 构建环境中编译，以链接 glibc 2.28 和 OpenSSL 1.1.1。证书默认验证使用系统 CA 包（Debian 上为 `ca-certificates`）。
 
 ```sh
 cargo build --release --locked --offline

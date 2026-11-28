@@ -8,6 +8,10 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
     pub fn with_default_port(mut self, port: u16) -> Self {
         self.port = self.port.or(Some(port));
         self

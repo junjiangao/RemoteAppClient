@@ -1,0 +1,229 @@
+use super::mcs::Joined;
+use std::io::{Read, Write};
+use std::net::IpAddr;
+
+const SERVER_CHANNEL: u16 = 1002;
+const DEMAND_ACTIVE: u16 = 0x11;
+const CONFIRM_ACTIVE: u16 = 0x13;
+const DATA_PDU: u16 = 0x17;
+
+pub fn activate(
+    stream: &mut (impl Read + Write),
+    joined: &Joined,
+    local_ip: IpAddr,
+) -> Result<u32, String> {
+    joined.send_global(stream, &client_info(local_ip))?;
+    check_license(&joined.receive_global(stream)?)?;
+    let demand = joined.receive_global(stream)?;
+    let (kind, source, demand) = share_control(&demand)?;
+    if kind != DEMAND_ACTIVE || demand.len() < 12 {
+        return Err("expected RDP Demand Active".to_owned());
+    }
+    let share_id = u32::from_le_bytes([demand[0], demand[1], demand[2], demand[3]]);
+    let source_size = usize::from(u16::from_le_bytes([demand[4], demand[5]]));
+    let set_size = usize::from(u16::from_le_bytes([demand[6], demand[7]]));
+    if demand.len() != 12 + source_size + set_size || set_size < 4 {
+        return Err("invalid Demand Active capability block length".to_owned());
+    }
+    let caps = &demand[8 + source_size..8 + source_size + set_size];
+    let bitmap = bitmap_settings(caps)?;
+    let confirm = confirm_active(share_id, bitmap);
+    joined.send_global(
+        stream,
+        &pack_share(CONFIRM_ACTIVE, joined.user_id, &confirm),
+    )?;
+
+    let [target_lo, target_hi] = source.to_le_bytes();
+    send_data(stream, joined, share_id, 31, &[1, 0, target_lo, target_hi])?;
+    send_data(stream, joined, share_id, 20, &[4, 0, 0, 0, 0, 0, 0, 0])?; // Cooperate
+    send_data(stream, joined, share_id, 20, &[1, 0, 0, 0, 0, 0, 0, 0])?; // Request Control
+    send_data(stream, joined, share_id, 39, &[0, 0, 0, 0, 3, 0, 50, 0])?; // Font List
+
+    let mut synchronized = false;
+    let mut cooperated = false;
+    let mut granted = false;
+    for _ in 0..32 {
+        let packet = joined.receive_global(stream)?;
+        let (kind, _, data) = share_control(&packet)?;
+        if kind != DATA_PDU || data.len() < 12 || data[..4] != share_id.to_le_bytes() {
+            return Err("unexpected share data during RDP finalization".to_owned());
+        }
+        if data[9] != 0 {
+            return Err("unexpected compressed share data during RDP finalization".to_owned());
+        }
+        let body = &data[12..];
+        match data[8] {
+            31 if body.starts_with(&[1, 0]) && body.len() == 4 => synchronized = true,
+            20 if body.starts_with(&[4, 0]) && body.len() == 8 => cooperated = true,
+            20 if body.starts_with(&[2, 0]) && body.len() == 8 => granted = true,
+            40 if body.len() >= 8 && synchronized && cooperated && granted => return Ok(share_id),
+            47 if body.len() >= 4 => {
+                let code = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                return Err(format!("server reported RDP error {:#x}", code));
+            }
+            20 | 31 | 40 => return Err("invalid RDP finalization sequence or PDU".to_owned()),
+            _ => {} // e.g. optional Set Keyboard Indicators
+        }
+    }
+    Err("server did not finish RDP activation".to_owned())
+}
+
+fn client_info(local_ip: IpAddr) -> Vec<u8> {
+    // SEC_INFO_PKT, CodePage, and INFO_MOUSE | INFO_DISABLECTRLALTDEL | INFO_UNICODE.
+    let mut info = vec![0x40, 0, 0, 0, 0, 0, 0, 0, 0x13, 0, 0, 0];
+    // Five empty strings, each with a 16-bit length and a UTF-16 terminator.
+    info.extend_from_slice(&[0; 20]);
+    let family = if local_ip.is_ipv4() { 2u16 } else { 23u16 };
+    let address: Vec<u8> = local_ip
+        .to_string()
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    info.extend_from_slice(&family.to_le_bytes());
+    info.extend_from_slice(&(address.len() as u16).to_le_bytes());
+    info.extend(address);
+    info.extend_from_slice(&[2, 0, 0, 0]); // empty client directory
+    info.extend_from_slice(&[0; 172]); // UTC time zone
+    info.extend_from_slice(&[0; 4]); // client session ID
+    info.extend_from_slice(&[0x07, 0, 0, 0]); // disable wallpaper, full drag and menu animation
+    info.extend_from_slice(&[0; 6]); // no reconnect cookie or reserved data
+    info
+}
+
+fn check_license(packet: &[u8]) -> Result<(), String> {
+    if packet.len() < 8 || packet[0] & 0x80 == 0 {
+        return Err("expected RDP licensing response".to_owned());
+    }
+    if packet[4] != 0xff {
+        return Err(
+            "server requires an RDP licensing exchange beyond STATUS_VALID_CLIENT".to_owned(),
+        );
+    }
+    if packet.len() < 20
+        || usize::from(u16::from_le_bytes([packet[6], packet[7]])) != packet.len() - 4
+        || packet[8..16] != [7, 0, 0, 0, 2, 0, 0, 0]
+    {
+        return Err("server licensing response did not confirm STATUS_VALID_CLIENT".to_owned());
+    }
+    let blob_size = usize::from(u16::from_le_bytes([packet[18], packet[19]]));
+    if blob_size != packet.len() - 20 {
+        return Err("invalid RDP licensing error blob length".to_owned());
+    }
+    Ok(())
+}
+
+fn bitmap_settings(mut caps: &[u8]) -> Result<(u16, u16, u16), String> {
+    let count = usize::from(u16::from_le_bytes([caps[0], caps[1]]));
+    caps = &caps[4..];
+    let mut bitmap = None;
+    for _ in 0..count {
+        if caps.len() < 4 {
+            return Err("truncated RDP capability header".to_owned());
+        }
+        let kind = u16::from_le_bytes([caps[0], caps[1]]);
+        let size = usize::from(u16::from_le_bytes([caps[2], caps[3]]));
+        if !(4..=caps.len()).contains(&size) {
+            return Err("invalid RDP capability length".to_owned());
+        }
+        if kind == 2 {
+            if bitmap.is_some() || size != 28 {
+                return Err("invalid or duplicate RDP Bitmap capability".to_owned());
+            }
+            bitmap = Some((
+                u16::from_le_bytes([caps[4], caps[5]]),
+                u16::from_le_bytes([caps[12], caps[13]]),
+                u16::from_le_bytes([caps[14], caps[15]]),
+            ));
+        }
+        caps = &caps[size..];
+    }
+    if !caps.is_empty() {
+        return Err("trailing bytes in RDP capabilities".to_owned());
+    }
+    bitmap
+        .filter(|(bpp, width, height)| {
+            matches!(bpp, 8 | 15 | 16 | 24 | 32) && *width > 0 && *height > 0
+        })
+        .ok_or_else(|| "Demand Active omitted valid RDP bitmap settings".to_owned())
+}
+
+fn pack_share(kind: u16, source: u16, body: &[u8]) -> Vec<u8> {
+    let mut packet = ((body.len() + 6) as u16).to_le_bytes().to_vec();
+    packet.extend_from_slice(&kind.to_le_bytes());
+    packet.extend_from_slice(&source.to_le_bytes());
+    packet.extend_from_slice(body);
+    packet
+}
+
+fn share_control(packet: &[u8]) -> Result<(u16, u16, &[u8]), String> {
+    if packet.len() < 6 || usize::from(u16::from_le_bytes([packet[0], packet[1]])) != packet.len() {
+        return Err("invalid RDP Share Control packet length".to_owned());
+    }
+    let kind = u16::from_le_bytes([packet[2], packet[3]]);
+    let source = u16::from_le_bytes([packet[4], packet[5]]);
+    Ok((kind, source, &packet[6..]))
+}
+
+fn send_data(
+    stream: &mut impl Write,
+    joined: &Joined,
+    share: u32,
+    kind: u8,
+    body: &[u8],
+) -> Result<(), String> {
+    let mut data = share.to_le_bytes().to_vec();
+    data.extend_from_slice(&[0, 1]); // padding and STREAM_LOW
+    data.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    data.extend_from_slice(&[kind, 0, 0, 0]); // no compression
+    data.extend_from_slice(body);
+    joined.send_global(stream, &pack_share(DATA_PDU, joined.user_id, &data))
+}
+
+fn confirm_active(share: u32, (bpp, width, height): (u16, u16, u16)) -> Vec<u8> {
+    let mut caps = Vec::new();
+    let mut add = |kind: u16, data: &[u8]| {
+        caps.extend_from_slice(&kind.to_le_bytes());
+        caps.extend_from_slice(&((data.len() + 4) as u16).to_le_bytes());
+        caps.extend_from_slice(data);
+    };
+    let mut general = [0; 20];
+    general[0] = 4; // OSMAJORTYPE_UNIX
+    general[5] = 2; // TS_CAPS_PROTOCOLVERSION
+    add(1, &general);
+
+    let mut bitmap = [0; 24];
+    for (field, value) in bitmap
+        .chunks_exact_mut(2)
+        .zip([bpp, 1, 1, 1, width, height, 0, 0, 1, 0, 1, 0])
+    {
+        field.copy_from_slice(&value.to_le_bytes());
+    }
+    add(2, &bitmap);
+
+    let mut order = [0; 84];
+    order[20..24].copy_from_slice(&[1, 0, 20, 0]); // desktop save granularity
+    order[26] = 1; // maximum order level
+    order[30] = 2; // NEGOTIATEORDERSUPPORT, with an empty order support mask
+    add(3, &order);
+    add(19, &[0; 36]); // no bitmap caches
+    add(8, &[0; 6]); // no color pointer cache
+    let mut input = [0; 84];
+    input[0] = 1; // INPUT_FLAG_SCANCODES
+    input[4..8].copy_from_slice(&0x0000_0409u32.to_le_bytes());
+    input[8] = 4;
+    input[16] = 12;
+    add(13, &input);
+    add(15, &[0; 4]); // no advanced brush support
+    add(16, &[0; 48]); // no glyph cache
+    add(20, &[0; 4]); // no virtual channel compression
+
+    let mut data = share.to_le_bytes().to_vec();
+    data.extend_from_slice(&SERVER_CHANNEL.to_le_bytes());
+    data.extend_from_slice(&4u16.to_le_bytes()); // source descriptor size
+    data.extend_from_slice(&((caps.len() + 4) as u16).to_le_bytes());
+    data.extend_from_slice(b"RAC\0");
+    data.extend_from_slice(&[9, 0, 0, 0]); // capability count and padding
+    data.extend(caps);
+    data
+}

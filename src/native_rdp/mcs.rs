@@ -1,0 +1,300 @@
+use super::{DESKTOP_HEIGHT, DESKTOP_WIDTH};
+use std::io::{Read, Write};
+
+const BASE_CHANNEL: u16 = 1001;
+const T124_OID: [u8; 7] = [0, 5, 0, 0x14, 0x7c, 0, 1];
+
+pub struct Joined {
+    pub user_id: u16,
+    pub global_channel: u16,
+}
+
+pub fn connect(stream: &mut (impl Read + Write), security_protocol: u32) -> Result<Joined, String> {
+    send(stream, &connect_initial(security_protocol))?;
+    let global_channel = read_connect_response(&receive(stream)?)?;
+
+    // Erect Domain Request with zero subHeight and subInterval, then Attach User Request.
+    send(stream, &[0x04, 1, 0, 1, 0])?;
+    send(stream, &[0x28])?;
+    let attach = receive(stream)?;
+    if attach.len() != 4 || attach[..2] != [0x2e, 0] {
+        return Err("MCS Attach User Confirm did not assign a user ID".to_owned());
+    }
+    let initiator = [attach[2], attach[3]];
+    let user_id = u16::from_be_bytes(initiator)
+        .checked_add(BASE_CHANNEL)
+        .ok_or("invalid MCS user ID")?;
+    if user_id == global_channel {
+        return Err("MCS assigned identical user and global channel IDs".to_owned());
+    }
+    for channel in [user_id, global_channel] {
+        let [high, low] = channel.to_be_bytes();
+        send(stream, &[0x38, initiator[0], initiator[1], high, low])?;
+        let expected = [0x3e, 0, initiator[0], initiator[1], high, low, high, low];
+        if receive(stream)? != expected {
+            return Err(format!(
+                "MCS Channel Join Confirm did not confirm channel {}",
+                channel
+            ));
+        }
+    }
+    Ok(Joined {
+        user_id,
+        global_channel,
+    })
+}
+
+fn connect_initial(security_protocol: u32) -> Vec<u8> {
+    // [MS-RDPBCGR] 2.2.1.3.2: client core data through serverSelectedProtocol.
+    let mut core = Vec::new();
+    core.extend_from_slice(&0x0008_0004u32.to_le_bytes()); // RDP 5.0 through 8.1
+    for value in [DESKTOP_WIDTH, DESKTOP_HEIGHT, 0xca01, 0xaa03] {
+        core.extend_from_slice(&value.to_le_bytes());
+    }
+    core.extend_from_slice(&0x0000_0409u32.to_le_bytes()); // US keyboard layout
+    core.extend_from_slice(&0u32.to_le_bytes()); // client build
+    for unit in "RemoteAppClient".encode_utf16().chain([0]) {
+        core.extend_from_slice(&unit.to_le_bytes());
+    }
+    for value in [4u32, 0, 12] {
+        core.extend_from_slice(&value.to_le_bytes());
+    }
+    core.extend_from_slice(&[0; 64]); // IME file name
+    core.extend_from_slice(&[0x01, 0xca, 1, 0, 0, 0, 0, 0]); // legacy color depth, product ID, serial
+    for value in [16u16, 0x0002, 0x0001] {
+        core.extend_from_slice(&value.to_le_bytes());
+    }
+    core.extend_from_slice(&[0; 64]); // client digital product ID
+    core.extend_from_slice(&[0, 0]); // connection type, pad
+    core.extend_from_slice(&security_protocol.to_le_bytes());
+
+    let mut client_data = gcc_block(0xc001, &core);
+    client_data.extend(gcc_block(0xc002, &[0; 8])); // encryption provided by TLS
+    client_data.extend(gcc_block(0xc003, &[0; 4])); // zero static virtual channels
+
+    let mut gcc = T124_OID.to_vec();
+    // PER ConferenceCreateRequest with one H.221 nonstandard user data set.
+    let mut conference = vec![0, 8, 0, 0x10, 0, 1, 0xc0, 0];
+    conference.extend_from_slice(b"Duca");
+    put_per_length(&mut conference, client_data.len());
+    conference.extend(client_data);
+    put_per_length(&mut gcc, conference.len());
+    gcc.extend(conference);
+
+    let mut body = vec![4, 1, 1, 4, 1, 1, 1, 1, 0xff];
+    for (channels, users, tokens, pdu_size) in [
+        (34u32, 2, 0, 65_535),
+        (1, 1, 1, 1056),
+        (65_535, 64_535, 65_535, 65_535),
+    ] {
+        let mut parameters = Vec::new();
+        for value in [channels, users, tokens, 1, 0, 1, pdu_size, 2] {
+            let bytes = value.to_be_bytes();
+            let start = match value {
+                0..=0x7f => 3,
+                0x80..=0x7fff => 2,
+                _ => 1,
+            };
+            put_ber(&mut parameters, &[2], &bytes[start..]);
+        }
+        put_ber(&mut body, &[0x30], &parameters);
+    }
+    put_ber(&mut body, &[4], &gcc);
+    let mut message = Vec::new();
+    put_ber(&mut message, &[0x7f, 0x65], &body);
+    message
+}
+
+fn read_connect_response(message: &[u8]) -> Result<u16, String> {
+    let mut message = message;
+    let mut body = take_ber(&mut message, &[0x7f, 0x66])?;
+    if !message.is_empty() {
+        return Err("trailing bytes after MCS Connect Response".to_owned());
+    }
+    let result = take_ber(&mut body, &[0x0a])?;
+    if result != [0] {
+        return Err(format!("MCS Connect Response result {:?}", result));
+    }
+    take_ber(&mut body, &[2])?; // calledConnectId
+    take_ber(&mut body, &[0x30])?; // domain parameters
+    let mut gcc = take_ber(&mut body, &[4])?;
+    if !body.is_empty() || take(&mut gcc, T124_OID.len())? != T124_OID {
+        return Err("invalid GCC response object identifier or length".to_owned());
+    }
+    // The server's ConnectData::connectPDU length is ignored per MS-RDPBCGR 3.2.5.3.3.
+    per_length(&mut gcc)?;
+    if take(&mut gcc, 1)? != [0x14] {
+        return Err("expected GCC Conference Create Response".to_owned());
+    }
+    take(&mut gcc, 2)?; // node ID
+    let tag_size = per_length(&mut gcc)?;
+    take(&mut gcc, tag_size)?;
+    if take(&mut gcc, 4)? != [0, 1, 0xc0, 0] || take(&mut gcc, 4)? != b"McDn" {
+        return Err("GCC response rejected the conference or omitted server data".to_owned());
+    }
+    let blocks_len = per_length(&mut gcc)?;
+    let mut blocks = take(&mut gcc, blocks_len)?;
+    if !gcc.is_empty() {
+        return Err("trailing bytes after GCC response".to_owned());
+    }
+    let mut global_channel = None;
+    let mut has_core = false;
+    let mut has_security = false;
+    while !blocks.is_empty() {
+        let header = take(&mut blocks, 4)?;
+        let kind = u16::from_le_bytes([header[0], header[1]]);
+        let length = usize::from(u16::from_le_bytes([header[2], header[3]]))
+            .checked_sub(4)
+            .ok_or("invalid GCC server block length")?;
+        let data = take(&mut blocks, length)?;
+        match kind {
+            0x0c01 if !has_core && data.len() >= 4 => has_core = true,
+            0x0c02 if !has_security && data == [0; 8] => has_security = true,
+            0x0c03 if global_channel.is_none() && data.len() == 4 && data[2..] == [0, 0] => {
+                global_channel = Some(u16::from_le_bytes([data[0], data[1]]));
+            }
+            0x0c01..=0x0c03 => {
+                return Err(format!("invalid or duplicate GCC server block {:#x}", kind))
+            }
+            _ => {} // Optional blocks for extensions we did not request.
+        }
+    }
+    if !has_core || !has_security {
+        return Err("GCC response omitted its core or TLS security block".to_owned());
+    }
+    global_channel
+        .filter(|id| *id >= BASE_CHANNEL)
+        .ok_or_else(|| "GCC response omitted a valid global channel".to_owned())
+}
+
+fn gcc_block(kind: u16, body: &[u8]) -> Vec<u8> {
+    let mut data = kind.to_le_bytes().to_vec();
+    data.extend_from_slice(&((body.len() + 4) as u16).to_le_bytes());
+    data.extend_from_slice(body);
+    data
+}
+
+fn put_ber(output: &mut Vec<u8>, tag: &[u8], data: &[u8]) {
+    output.extend_from_slice(tag);
+    let size = data.len();
+    match size {
+        0..=127 => output.push(size as u8),
+        128..=255 => output.extend_from_slice(&[0x81, size as u8]),
+        _ => {
+            output.push(0x82);
+            output.extend_from_slice(&(size as u16).to_be_bytes());
+        }
+    }
+    output.extend_from_slice(data);
+}
+
+fn take_ber<'a>(input: &mut &'a [u8], tag: &[u8]) -> Result<&'a [u8], String> {
+    if take(input, tag.len())? != tag {
+        return Err(format!("unexpected BER tag, expected {:x?}", tag));
+    }
+    let first = take(input, 1)?[0];
+    let length = match first {
+        0..=127 => usize::from(first),
+        0x81 => usize::from(take(input, 1)?[0]),
+        0x82 => {
+            let length = take(input, 2)?;
+            usize::from(u16::from_be_bytes([length[0], length[1]]))
+        }
+        _ => return Err("unsupported BER length in MCS packet".to_owned()),
+    };
+    take(input, length)
+}
+
+fn put_per_length(output: &mut Vec<u8>, size: usize) {
+    if size < 128 {
+        output.push(size as u8);
+    } else {
+        output.extend_from_slice(&(0x8000 | size as u16).to_be_bytes());
+    }
+}
+
+fn per_length(input: &mut &[u8]) -> Result<usize, String> {
+    let first = take(input, 1)?[0];
+    if first & 0x80 == 0 {
+        Ok(usize::from(first))
+    } else {
+        let second = take(input, 1)?[0];
+        Ok(usize::from(u16::from_be_bytes([first & 0x7f, second])))
+    }
+}
+
+fn take<'a>(input: &mut &'a [u8], length: usize) -> Result<&'a [u8], String> {
+    if length > input.len() {
+        return Err("truncated MCS or GCC packet".to_owned());
+    }
+    let (data, remaining) = input.split_at(length);
+    *input = remaining;
+    Ok(data)
+}
+
+fn send(stream: &mut impl Write, payload: &[u8]) -> Result<(), String> {
+    let length = u16::try_from(payload.len() + 7).map_err(|_| "MCS packet exceeds TPKT size")?;
+    let [high, low] = length.to_be_bytes();
+    let mut data = Vec::with_capacity(usize::from(length));
+    data.extend_from_slice(&[3, 0, high, low, 2, 0xf0, 0x80]);
+    data.extend_from_slice(payload);
+    stream
+        .write_all(&data)
+        .map_err(|err| format!("send MCS data: {}", err))
+}
+
+fn receive(stream: &mut impl Read) -> Result<Vec<u8>, String> {
+    let mut header = [0; 7];
+    stream
+        .read_exact(&mut header[..4])
+        .map_err(|err| format!("read MCS TPKT header: {}", err))?;
+    let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+    if header[0] != 3 || length < header.len() {
+        return Err("invalid MCS TPKT header".to_owned());
+    }
+    stream
+        .read_exact(&mut header[4..])
+        .map_err(|err| format!("read MCS X.224 header: {}", err))?;
+    if header[4..] != [2, 0xf0, 0x80] {
+        return Err("invalid MCS X.224 Data TPDU".to_owned());
+    }
+    let mut payload = vec![0; length - header.len()];
+    stream
+        .read_exact(&mut payload)
+        .map_err(|err| format!("read MCS data: {}", err))?;
+    Ok(payload)
+}
+
+impl Joined {
+    pub fn send_global(&self, stream: &mut impl Write, body: &[u8]) -> Result<(), String> {
+        if body.len() > 0x7fff {
+            return Err("MCS Send Data Request requires segmentation".to_owned());
+        }
+        let mut message = vec![0x64];
+        message.extend_from_slice(&(self.user_id - BASE_CHANNEL).to_be_bytes());
+        message.extend_from_slice(&self.global_channel.to_be_bytes());
+        message.push(0x70); // high priority, complete PDU
+        put_per_length(&mut message, body.len());
+        message.extend_from_slice(body);
+        send(stream, &message)
+    }
+
+    pub fn receive_global(&self, stream: &mut impl Read) -> Result<Vec<u8>, String> {
+        let message = receive(stream)?;
+        let mut remaining = message.as_slice();
+        let header = take(&mut remaining, 6)?;
+        if header[0] != 0x68
+            || header[3..5] != self.global_channel.to_be_bytes()
+            || header[5] & 0x30 != 0x30
+        {
+            return Err(
+                "expected an unsegmented MCS Send Data Indication on the global channel".to_owned(),
+            );
+        }
+        let length = per_length(&mut remaining)?;
+        if remaining.len() != length {
+            return Err("invalid MCS Send Data Indication length".to_owned());
+        }
+        Ok(remaining.to_vec())
+    }
+}
